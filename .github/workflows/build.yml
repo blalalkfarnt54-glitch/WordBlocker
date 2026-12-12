@@ -44,8 +44,8 @@ jobs:
                   applicationId = "com.example.wordguard"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  versionCode = 4
+                  versionName = "1.3"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -86,7 +86,7 @@ jobs:
           cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeViewTextChanged|typeViewTextSelectionChanged|typeWindowContentChanged"
+              android:accessibilityEventTypes="typeViewTextChanged|typeViewTextSelectionChanged|typeWindowContentChanged|typeWindowStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:canRetrieveWindowContent="true"
               android:notificationTimeout="0"
@@ -95,7 +95,7 @@ jobs:
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
               <string name="app_name">حارس الكلمات</string>
-              <string name="service_desc">يراقب خانات الكتابة والبحث ويمسح الكتابة ويرجعك للشاشة الرئيسية عند كتابة كلمة ممنوعة. لا يخزّن ولا يرسل أي نص.</string>
+              <string name="service_desc">يراقب خانات الكتابة والبحث ويمسح الكتابة ويرجعك للشاشة الرئيسية عند كتابة كلمة ممنوعة، ويسألك أسئلة قبل السماح بحذف التطبيق. لا يخزّن ولا يرسل أي نص.</string>
           </resources>
           EOF
           cat > app/src/main/res/values/colors.xml <<'EOF'
@@ -230,26 +230,132 @@ jobs:
               }
           }
           EOF
+          cat > $D/Quiz.kt <<'EOF'
+          package com.example.wordguard
+
+          import kotlin.random.Random
+
+          class Q(val text: String, val options: List<String>, val answer: Int)
+
+          object Quiz {
+              private fun build(text: String, correct: String, wrong: List<String>): Q {
+                  val all = (listOf(correct) + wrong).distinct().shuffled()
+                  return Q(text, all, all.indexOf(correct))
+              }
+
+              private fun numQ(text: String, ans: Int, deltas: List<Int> = listOf(10, -10, 1, -1, 100, -100, 20, -20)): Q {
+                  val wrong = deltas.shuffled().map { ans + it }.filter { it > 0 }.take(3).map { it.toString() }
+                  return build(text, ans.toString(), wrong)
+              }
+
+              private fun mult(): Q {
+                  val a = Random.nextInt(23, 90)
+                  val b = Random.nextInt(12, 50)
+                  return numQ("كم ناتج ${a} × ${b} ؟", a * b)
+              }
+
+              private fun percent(): Q {
+                  val p = listOf(15, 25, 35, 45, 65, 75, 85).random()
+                  val k = Random.nextInt(10, 200)
+                  return numQ("كم يساوي ${p}% من ${k * 20} ؟", p * k / 5, listOf(5, -5, 10, -10, 15, -15, 20))
+              }
+
+              private fun equation(): Q {
+                  val x = Random.nextInt(5, 41)
+                  val a = Random.nextInt(5, 10)
+                  val c = Random.nextInt(2, a)
+                  val b = Random.nextInt(3, (a - c) * x)
+                  val d = (a - c) * x - b
+                  return numQ("إذا كان ${a}س − ${b} = ${c}س + ${d} فكم قيمة س ؟", x, listOf(1, -1, 2, -2, 3, -3, 5))
+              }
+
+              private fun squares(): Q {
+                  val a = Random.nextInt(11, 30)
+                  val b = Random.nextInt(11, 30)
+                  return numQ("كم ناتج ${a}² + ${b}² ؟", a * a + b * b)
+              }
+
+              private fun sequence(): Q {
+                  val t = mutableListOf(Random.nextInt(2, 10))
+                  repeat(4) { t.add(t.last() * 2 + 1) }
+                  val ans = t.last() * 2 + 1
+                  return numQ("ما العدد التالي: ${t.joinToString("، ")} ، ... ؟", ans, listOf(1, -1, 2, -2, 4, -4))
+              }
+
+              private fun facts(): List<Q> = listOf(
+                  build("كم عدد آيات سورة البقرة؟", "286", listOf("280", "285", "287")),
+                  build("كم عدد عظام جسم الإنسان البالغ؟", "206", listOf("196", "212", "216")),
+                  build("في أي سنة فُتحت القسطنطينية على يد محمد الفاتح؟", "1453", listOf("1258", "1517", "1492")),
+                  build("ما العدد الذري للحديد؟", "26", listOf("24", "28", "30")),
+                  build("كم يبعد القمر عن الأرض تقريباً؟", "384 ألف كم", listOf("150 ألف كم", "38 ألف كم", "3.8 مليون كم")),
+                  build("ما عاصمة أستراليا؟", "كانبرا", listOf("سيدني", "ملبورن", "بيرث")),
+                  build("كم عدد الكروموسومات في الخلية الجسدية للإنسان؟", "46", listOf("23", "44", "48")),
+                  build("ما سرعة الضوء تقريباً بالكيلومتر في الثانية؟", "300 ألف", listOf("30 ألف", "3 ملايين", "150 ألف")),
+                  build("من مؤسس الدولة الأموية؟", "معاوية بن أبي سفيان", listOf("عبد الملك بن مروان", "يزيد بن معاوية", "مروان بن الحكم")),
+                  build("في أي عام كانت معركة حطين؟", "1187م", listOf("1099م", "1260م", "1071م"))
+              )
+
+              fun make(): List<Q> {
+                  val gens: List<() -> Q> = listOf({ mult() }, { percent() }, { equation() }, { squares() }, { sequence() })
+                  val math = gens.shuffled().take(3).map { it() }
+                  return (math + facts().shuffled().take(2)).shuffled()
+              }
+          }
+          EOF
           cat > $D/GuardService.kt <<'EOF'
           package com.example.wordguard
 
           import android.accessibilityservice.AccessibilityService
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.os.Build
           import android.os.Bundle
           import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
           import android.widget.Toast
 
           class GuardService : AccessibilityService() {
               private var lastAction = 0L
               private var lastScan = 0L
+              private var lastQuizScan = 0L
+              private var quizView: LinearLayout? = null
+              private var questions: List<Q> = emptyList()
+              private var qi = 0
+
+              private val keys = listOf("uninstall", "الغاء تثبيت", "الغاء التثبيت", "ايقاف اجباري", "force stop", "فرض الايقاف")
+
+              private fun prefs() = getSharedPreferences("p", 0)
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun norm(s: String) = s.lowercase().replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
 
               override fun onAccessibilityEvent(e: AccessibilityEvent?) {
                   if (e == null) return
-                  if (e.packageName?.toString() == packageName) return
+                  val pkg = e.packageName?.toString()
+                  if (pkg == packageName) return
                   val now = SystemClock.elapsedRealtime()
+
+                  if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                      e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+                      if (quizView == null && now - lastQuizScan > 400) {
+                          lastQuizScan = now
+                          if (isUninstallScreen(pkg)) {
+                              guardUninstall()
+                              return
+                          }
+                      }
+                  }
+                  if (quizView != null) return
                   if (now - lastAction < 1500) return
+
                   when (e.eventType) {
                       AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
                       AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
@@ -265,6 +371,124 @@ jobs:
                           if (focusedBlocked(false)) punish(null)
                       }
                   }
+              }
+
+              private fun collect(n: AccessibilityNodeInfo?, sb: StringBuilder, d: Int) {
+                  if (n == null || d > 14 || sb.length > 5000) return
+                  n.text?.let { sb.append(it).append(' ') }
+                  n.contentDescription?.let { sb.append(it).append(' ') }
+                  for (i in 0 until n.childCount) collect(n.getChild(i), sb, d + 1)
+              }
+
+              private fun isUninstallScreen(pkg: String?): Boolean {
+                  if (pkg == null) return false
+                  if (!(pkg.contains("packageinstaller") || pkg.contains("settings"))) return false
+                  val root = rootInActiveWindow ?: return false
+                  val sb = StringBuilder()
+                  collect(root, sb, 0)
+                  val t = norm(sb.toString())
+                  if (t.length > 900 || !t.contains(norm(getString(R.string.app_name)))) return false
+                  return keys.any { t.contains(it) }
+              }
+
+              private fun guardUninstall() {
+                  val nowMs = System.currentTimeMillis()
+                  val sp = prefs()
+                  if (nowMs < sp.getLong("pass", 0L)) return
+                  val lock = sp.getLong("lock", 0L)
+                  if (nowMs < lock) {
+                      performGlobalAction(GLOBAL_ACTION_HOME)
+                      Toast.makeText(this, "حاول بعد ${(lock - nowMs) / 60000 + 1} دقيقة", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  showQuiz()
+              }
+
+              private fun showQuiz() {
+                  if (quizView != null) return
+                  questions = Quiz.make()
+                  qi = 0
+                  val ll = LinearLayout(this)
+                  ll.orientation = LinearLayout.VERTICAL
+                  ll.gravity = Gravity.CENTER
+                  ll.setBackgroundColor(Color.parseColor("#0B3D2E"))
+                  ll.setPadding(dp(24), dp(24), dp(24), dp(24))
+                  ll.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.OPAQUE
+                  )
+                  try {
+                      (getSystemService(WINDOW_SERVICE) as WindowManager).addView(ll, lp)
+                      quizView = ll
+                      render()
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun render() {
+                  val ll = quizView ?: return
+                  ll.removeAllViews()
+                  val q = questions[qi]
+
+                  fun tv(t: String, size: Float, color: String, bold: Boolean): TextView {
+                      val v = TextView(this)
+                      v.text = t
+                      v.textSize = size
+                      v.gravity = Gravity.CENTER
+                      v.setTextColor(Color.parseColor(color))
+                      if (bold) v.setTypeface(null, Typeface.BOLD)
+                      return v
+                  }
+                  fun margin(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+
+                  ll.addView(tv("وَنَهَى النَّفْسَ عَنِ الْهَوَىٰ", 22f, "#F5D78E", true), margin(0))
+                  ll.addView(tv("سؤال ${qi + 1} من ${questions.size}", 15f, "#CFE3D8", false), margin(10))
+                  ll.addView(tv(q.text, 24f, "#FFFFFF", true), margin(22))
+                  q.options.forEachIndexed { i, o ->
+                      val b = Button(this)
+                      b.text = o
+                      b.isAllCaps = false
+                      b.textSize = 18f
+                      b.setTextColor(Color.parseColor("#0B3D2E"))
+                      b.background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#F5D78E"))
+                          cornerRadius = dp(14).toFloat()
+                      }
+                      b.setOnClickListener { answer(i) }
+                      ll.addView(b, margin(12))
+                  }
+              }
+
+              private fun answer(i: Int) {
+                  if (i == questions[qi].answer) {
+                      qi++
+                      if (qi >= questions.size) passQuiz() else render()
+                  } else {
+                      failQuiz()
+                  }
+              }
+
+              private fun passQuiz() {
+                  removeQuiz()
+                  prefs().edit().putLong("pass", System.currentTimeMillis() + 3 * 60000L).apply()
+                  Toast.makeText(this, "تمام، عندك 3 دقائق", Toast.LENGTH_LONG).show()
+              }
+
+              private fun failQuiz() {
+                  removeQuiz()
+                  prefs().edit().putLong("lock", System.currentTimeMillis() + 10 * 60000L).apply()
+                  performGlobalAction(GLOBAL_ACTION_HOME)
+                  Toast.makeText(this, "إجابة خاطئة، حاول بعد 10 دقائق", Toast.LENGTH_LONG).show()
+              }
+
+              private fun removeQuiz() {
+                  val v = quizView ?: return
+                  try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(v) } catch (_: Exception) {}
+                  quizView = null
               }
 
               private fun clearNode(n: AccessibilityNodeInfo) {
@@ -289,13 +513,18 @@ jobs:
                   lastAction = SystemClock.elapsedRealtime()
                   if (src != null && src.isEditable && !src.isPassword) clearNode(src)
                   focusedBlocked(true)
-                  val sp = getSharedPreferences("p", 0)
+                  val sp = prefs()
                   sp.edit().putInt("blocked", sp.getInt("blocked", 0) + 1).apply()
                   performGlobalAction(GLOBAL_ACTION_HOME)
                   Toast.makeText(this, "تم حذف الكتابة", Toast.LENGTH_SHORT).show()
               }
 
               override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  removeQuiz()
+              }
           }
           EOF
           cat > $D/MainActivity.kt <<'EOF'
@@ -438,7 +667,7 @@ jobs:
                   }
                   root.addView(activate, lp(18))
 
-                  val foot = label("لا يخزّن ولا يرسل أي نص من جهازك", 13f, "#8FB5A2")
+                  val foot = label("حماية الحذف مفعّلة: 5 أسئلة قبل إلغاء التثبيت", 13f, "#8FB5A2")
                   foot.gravity = Gravity.CENTER
                   root.addView(foot, lp(18))
 
