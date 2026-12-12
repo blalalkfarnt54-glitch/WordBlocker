@@ -16,7 +16,7 @@ jobs:
       - name: Generate project
         run: |
           P=proj
-          D=$P/app/src/main/java/com/example/wordguard
+          D=$PWD/app/src/main/java/com/example/wordguard
           mkdir -p $D $P/app/src/main/res/xml $P/app/src/main/res/values
           cd $P
           cat > settings.gradle.kts <<'EOF'
