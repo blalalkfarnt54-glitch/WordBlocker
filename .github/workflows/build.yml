@@ -17,7 +17,7 @@ jobs:
         run: |
           P=$PWD/proj
           D=$P/app/src/main/java/com/example/wordguard
-          mkdir -p $D $P/app/src/main/res/xml $P/app/src/main/res/values
+          mkdir -p $D $P/app/src/main/res/xml $P/app/src/main/res/values $P/app/src/main/res/drawable $P/app/src/main/res/mipmap-anydpi-v26
           cd $P
           cat > settings.gradle.kts <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -42,10 +42,10 @@ jobs:
               compileSdk = 34
               defaultConfig {
                   applicationId = "com.example.wordguard"
-                  minSdk = 24
+                  minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -58,9 +58,11 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <application
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
                   android:label="@string/app_name"
                   android:supportsRtl="true"
-                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -95,6 +97,35 @@ jobs:
               <string name="app_name">حارس الكلمات</string>
               <string name="service_desc">يراقب خانات الكتابة والبحث ويمسح الكتابة ويرجعك للشاشة الرئيسية عند كتابة كلمة ممنوعة. لا يخزّن ولا يرسل أي نص.</string>
           </resources>
+          EOF
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <resources>
+              <color name="ic_bg">#0B3D2E</color>
+          </resources>
+          EOF
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#F5D78E"
+                  android:pathData="M54,24 L78,33 L78,54 C78,68 68,78 54,84 C40,78 30,68 30,54 L30,33 Z" />
+              <path
+                  android:strokeColor="#0B3D2E"
+                  android:strokeWidth="5"
+                  android:strokeLineCap="round"
+                  android:strokeLineJoin="round"
+                  android:pathData="M43,54 L51,62 L66,46" />
+          </vector>
+          EOF
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
           EOF
           cat > $D/Words.kt <<'EOF'
           package com.example.wordguard
@@ -258,6 +289,8 @@ jobs:
                   lastAction = SystemClock.elapsedRealtime()
                   if (src != null && src.isEditable && !src.isPassword) clearNode(src)
                   focusedBlocked(true)
+                  val sp = getSharedPreferences("p", 0)
+                  sp.edit().putInt("blocked", sp.getInt("blocked", 0) + 1).apply()
                   performGlobalAction(GLOBAL_ACTION_HOME)
                   Toast.makeText(this, "تم حذف الكتابة", Toast.LENGTH_SHORT).show()
               }
@@ -270,32 +303,125 @@ jobs:
 
           import android.app.Activity
           import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.os.Bundle
           import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
           import android.widget.Button
           import android.widget.EditText
           import android.widget.LinearLayout
+          import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
 
           class MainActivity : Activity() {
+              private lateinit var statusText: TextView
+              private lateinit var dot: View
+              private lateinit var wordsNum: TextView
+              private lateinit var blockedNum: TextView
+              private lateinit var activate: Button
+
+              private val green = "#0B3D2E"
+              private val card = "#12503C"
+              private val gold = "#F5D78E"
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun shape(color: String, r: Int, stroke: String? = null) = GradientDrawable().apply {
+                  setColor(Color.parseColor(color))
+                  cornerRadius = dp(r).toFloat()
+                  if (stroke != null) setStroke(dp(1), Color.parseColor(stroke))
+              }
+
+              private fun label(t: String, size: Float, color: String, bold: Boolean = false) = TextView(this).apply {
+                  text = t
+                  textSize = size
+                  setTextColor(Color.parseColor(color))
+                  if (bold) setTypeface(null, Typeface.BOLD)
+              }
+
+              private fun lp(top: Int = 0) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+
+              private fun button(t: String, filled: Boolean, onClick: () -> Unit) = Button(this).apply {
+                  text = t
+                  isAllCaps = false
+                  textSize = 16f
+                  setTextColor(Color.parseColor(if (filled) green else gold))
+                  background = shape(if (filled) gold else card, 14, if (filled) null else gold)
+                  setOnClickListener { onClick() }
+              }
+
+              private fun statCard(num: TextView, name: String): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.gravity = Gravity.CENTER
+                  c.setPadding(dp(12), dp(18), dp(12), dp(18))
+                  c.background = shape(card, 18)
+                  num.textSize = 32f
+                  num.setTextColor(Color.parseColor(gold))
+                  num.setTypeface(null, Typeface.BOLD)
+                  num.gravity = Gravity.CENTER
+                  c.addView(num)
+                  val l = label(name, 14f, "#CFE3D8")
+                  l.gravity = Gravity.CENTER
+                  c.addView(l)
+                  return c
+              }
+
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
-                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  window.statusBarColor = Color.parseColor(green)
+                  window.navigationBarColor = Color.parseColor(green)
+
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
-                  root.setPadding(pad, pad, pad, pad)
+                  root.setPadding(dp(20), dp(48), dp(20), dp(28))
+                  root.layoutDirection = View.LAYOUT_DIRECTION_RTL
 
-                  val info = TextView(this)
-                  info.textSize = 18f
-                  fun refresh() { info.text = "عدد الكلمات المحمية: " + Words.count(this) }
-                  refresh()
+                  val title = label("حارس الكلمات", 30f, gold, true)
+                  title.gravity = Gravity.CENTER
+                  root.addView(title, lp())
+                  val sub = label("وَنَهَى النَّفْسَ عَنِ الْهَوَىٰ", 16f, "#CFE3D8")
+                  sub.gravity = Gravity.CENTER
+                  root.addView(sub, lp(6))
 
+                  val statusCard = LinearLayout(this)
+                  statusCard.orientation = LinearLayout.HORIZONTAL
+                  statusCard.gravity = Gravity.CENTER_VERTICAL
+                  statusCard.setPadding(dp(18), dp(18), dp(18), dp(18))
+                  statusCard.background = shape(card, 18)
+                  dot = View(this)
+                  statusCard.addView(dot, LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(12) })
+                  statusText = label("", 17f, "#FFFFFF", true)
+                  statusCard.addView(statusText)
+                  root.addView(statusCard, lp(28))
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  wordsNum = TextView(this)
+                  blockedNum = TextView(this)
+                  row.addView(statCard(wordsNum, "كلمة محمية"), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+                  row.addView(statCard(blockedNum, "مرة منع"), LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+                  root.addView(row, lp(14))
+
+                  val addCard = LinearLayout(this)
+                  addCard.orientation = LinearLayout.VERTICAL
+                  addCard.setPadding(dp(16), dp(16), dp(16), dp(16))
+                  addCard.background = shape(card, 18)
+                  addCard.addView(label("أضف كلمة خاصة", 16f, gold, true))
                   val input = EditText(this)
-                  input.hint = "أضف كلمة خاصة (لن تظهر بعد الإضافة)"
-                  val add = Button(this)
-                  add.text = "إضافة"
-                  add.setOnClickListener {
+                  input.hint = "اكتب الكلمة (لن تظهر بعد الإضافة)"
+                  input.setHintTextColor(Color.parseColor("#8FB5A2"))
+                  input.setTextColor(Color.WHITE)
+                  input.setSingleLine(true)
+                  input.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  input.background = shape(green, 12, "#2E7058")
+                  addCard.addView(input, lp(10))
+                  addCard.addView(button("إضافة", false) {
                       val w = input.text.toString().trim()
                       if (w.isNotEmpty()) {
                           getSharedPreferences("p", 0).edit()
@@ -304,16 +430,44 @@ jobs:
                           refresh()
                           Toast.makeText(this, "تمت الإضافة", Toast.LENGTH_SHORT).show()
                       }
-                  }
-                  val act = Button(this)
-                  act.text = "تفعيل الحماية (إعدادات إمكانية الوصول)"
-                  act.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  }, lp(10))
+                  root.addView(addCard, lp(14))
 
-                  root.addView(info)
-                  root.addView(input)
-                  root.addView(add)
-                  root.addView(act)
-                  setContentView(root)
+                  activate = button("", true) {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  root.addView(activate, lp(18))
+
+                  val foot = label("لا يخزّن ولا يرسل أي نص من جهازك", 13f, "#8FB5A2")
+                  foot.gravity = Gravity.CENTER
+                  root.addView(foot, lp(18))
+
+                  val scroll = ScrollView(this)
+                  scroll.setBackgroundColor(Color.parseColor(green))
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun enabled(): Boolean {
+                  val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                  return s != null && s.contains("$packageName/")
+              }
+
+              private fun refresh() {
+                  val on = enabled()
+                  dot.background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.parseColor(if (on) "#4CAF50" else "#E57373"))
+                  }
+                  statusText.text = if (on) "الحماية مفعّلة" else "الحماية متوقفة"
+                  activate.text = if (on) "إعدادات إمكانية الوصول" else "تفعيل الحماية"
+                  wordsNum.text = Words.count(this).toString()
+                  blockedNum.text = getSharedPreferences("p", 0).getInt("blocked", 0).toString()
               }
           }
           EOF
