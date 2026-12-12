@@ -44,8 +44,8 @@ jobs:
                   applicationId = "com.example.wordguard"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 6
-                  versionName = "1.5"
+                  versionCode = 7
+                  versionName = "1.6"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -227,6 +227,53 @@ jobs:
                       }
                   }
                   return false
+              }
+          }
+          EOF
+          cat > $D/Stats.kt <<'EOF'
+          package com.example.wordguard
+
+          import android.content.Context
+          import java.util.TimeZone
+
+          object Stats {
+              private fun sp(c: Context) = c.getSharedPreferences("p", 0)
+
+              private fun today(): Long {
+                  val n = System.currentTimeMillis()
+                  return (n + TimeZone.getDefault().getOffset(n)) / 86400000L
+              }
+
+              private fun init(c: Context) {
+                  val s = sp(c)
+                  if (s.getLong("start", 0L) == 0L) s.edit().putLong("start", System.currentTimeMillis()).apply()
+              }
+
+              private fun elapsed(c: Context): Long {
+                  init(c)
+                  return System.currentTimeMillis() - sp(c).getLong("start", System.currentTimeMillis())
+              }
+
+              fun streakDays(c: Context): Int = (elapsed(c) / 86400000L).toInt()
+
+              fun streakHours(c: Context): Int = ((elapsed(c) / 3600000L) % 24L).toInt()
+
+              fun best(c: Context): Int = maxOf(sp(c).getInt("best", 0), streakDays(c))
+
+              fun total(c: Context): Int = sp(c).getInt("blocked", 0)
+
+              fun dayCount(c: Context, daysAgo: Int): Int = sp(c).getInt("d_" + (today() - daysAgo), 0)
+
+              fun record(c: Context) {
+                  init(c)
+                  val s = sp(c)
+                  val key = "d_" + today()
+                  s.edit()
+                      .putInt("best", maxOf(s.getInt("best", 0), streakDays(c)))
+                      .putLong("start", System.currentTimeMillis())
+                      .putInt("blocked", s.getInt("blocked", 0) + 1)
+                      .putInt(key, s.getInt(key, 0) + 1)
+                      .apply()
               }
           }
           EOF
@@ -517,8 +564,7 @@ jobs:
                   lastAction = SystemClock.elapsedRealtime()
                   if (src != null && src.isEditable && !src.isPassword) clearNode(src)
                   focusedBlocked(true)
-                  val sp = prefs()
-                  sp.edit().putInt("blocked", sp.getInt("blocked", 0) + 1).apply()
+                  Stats.record(this)
                   performGlobalAction(GLOBAL_ACTION_HOME)
                   Toast.makeText(this, "تم حذف الكتابة", Toast.LENGTH_SHORT).show()
               }
@@ -549,17 +595,25 @@ jobs:
           import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
+          import java.util.Calendar
 
           class MainActivity : Activity() {
               private lateinit var statusText: TextView
               private lateinit var dot: View
-              private lateinit var wordsNum: TextView
-              private lateinit var blockedNum: TextView
+              private lateinit var streakNum: TextView
+              private lateinit var streakSub: TextView
+              private lateinit var streakMsg: TextView
+              private lateinit var todayNum: TextView
+              private lateinit var totalNum: TextView
+              private lateinit var bestNum: TextView
+              private lateinit var chart: LinearLayout
+              private lateinit var foot: TextView
               private lateinit var activate: Button
 
               private val green = "#0B3D2E"
               private val card = "#12503C"
               private val gold = "#F5D78E"
+              private val dayNames = listOf("أحد", "اثنين", "ثلاثاء", "أربعاء", "خميس", "جمعة", "سبت")
 
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -591,14 +645,31 @@ jobs:
                   val c = LinearLayout(this)
                   c.orientation = LinearLayout.VERTICAL
                   c.gravity = Gravity.CENTER
-                  c.setPadding(dp(12), dp(18), dp(12), dp(18))
+                  c.setPadding(dp(8), dp(16), dp(8), dp(16))
                   c.background = shape(card, 18)
-                  num.textSize = 32f
+                  num.textSize = 28f
                   num.setTextColor(Color.parseColor(gold))
                   num.setTypeface(null, Typeface.BOLD)
                   num.gravity = Gravity.CENTER
                   c.addView(num)
-                  val l = label(name, 14f, "#CFE3D8")
+                  val l = label(name, 13f, "#CFE3D8")
+                  l.gravity = Gravity.CENTER
+                  c.addView(l)
+                  return c
+              }
+
+              private fun column(count: Int, name: String): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                  val n = label(if (count > 0) count.toString() else "✓", 12f, if (count > 0) "#FF8A80" else gold)
+                  n.gravity = Gravity.CENTER
+                  c.addView(n)
+                  val h = if (count > 0) dp(10 + minOf(count, 10) * 7) else dp(6)
+                  val bar = View(this)
+                  bar.background = shape(if (count > 0) "#E57373" else gold, 6)
+                  c.addView(bar, LinearLayout.LayoutParams(dp(18), h).apply { topMargin = dp(4); bottomMargin = dp(4) })
+                  val l = label(name, 11f, "#CFE3D8")
                   l.gravity = Gravity.CENTER
                   c.addView(l)
                   return c
@@ -611,10 +682,10 @@ jobs:
 
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
-                  root.setPadding(dp(20), dp(48), dp(20), dp(28))
+                  root.setPadding(dp(20), dp(44), dp(20), dp(28))
                   root.layoutDirection = View.LAYOUT_DIRECTION_RTL
 
-                  val title = label("حارس الكلمات", 30f, gold, true)
+                  val title = label("حارس الكلمات", 28f, gold, true)
                   title.gravity = Gravity.CENTER
                   root.addView(title, lp())
                   val sub = label("وَنَهَى النَّفْسَ عَنِ الْهَوَىٰ", 16f, "#CFE3D8")
@@ -624,22 +695,55 @@ jobs:
                   val statusCard = LinearLayout(this)
                   statusCard.orientation = LinearLayout.HORIZONTAL
                   statusCard.gravity = Gravity.CENTER_VERTICAL
-                  statusCard.setPadding(dp(18), dp(18), dp(18), dp(18))
+                  statusCard.setPadding(dp(18), dp(16), dp(18), dp(16))
                   statusCard.background = shape(card, 18)
                   dot = View(this)
                   statusCard.addView(dot, LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(12) })
                   statusText = label("", 17f, "#FFFFFF", true)
                   statusCard.addView(statusText)
-                  root.addView(statusCard, lp(28))
+                  root.addView(statusCard, lp(22))
+
+                  val streakCard = LinearLayout(this)
+                  streakCard.orientation = LinearLayout.VERTICAL
+                  streakCard.gravity = Gravity.CENTER
+                  streakCard.setPadding(dp(20), dp(22), dp(20), dp(22))
+                  streakCard.background = shape(card, 22, gold)
+                  val st = label("أيام بدون محاولة", 15f, "#CFE3D8")
+                  st.gravity = Gravity.CENTER
+                  streakCard.addView(st)
+                  streakNum = label("0", 64f, gold, true)
+                  streakNum.gravity = Gravity.CENTER
+                  streakCard.addView(streakNum)
+                  streakSub = label("", 15f, "#FFFFFF")
+                  streakSub.gravity = Gravity.CENTER
+                  streakCard.addView(streakSub)
+                  streakMsg = label("", 14f, "#CFE3D8")
+                  streakMsg.gravity = Gravity.CENTER
+                  streakCard.addView(streakMsg, lp(10))
+                  root.addView(streakCard, lp(14))
 
                   val row = LinearLayout(this)
                   row.orientation = LinearLayout.HORIZONTAL
                   row.layoutDirection = View.LAYOUT_DIRECTION_RTL
-                  wordsNum = TextView(this)
-                  blockedNum = TextView(this)
-                  row.addView(statCard(wordsNum, "كلمة محمية"), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-                  row.addView(statCard(blockedNum, "مرة منع"), LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
-                  root.addView(row, lp(14))
+                  todayNum = TextView(this)
+                  totalNum = TextView(this)
+                  bestNum = TextView(this)
+                  row.addView(statCard(todayNum, "محاولات اليوم"), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
+                  row.addView(statCard(totalNum, "كل المحاولات"), LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(5); marginEnd = dp(5) })
+                  row.addView(statCard(bestNum, "أفضل التزام"), LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(5) })
+                  root.addView(row, lp(12))
+
+                  val chartCard = LinearLayout(this)
+                  chartCard.orientation = LinearLayout.VERTICAL
+                  chartCard.setPadding(dp(16), dp(16), dp(16), dp(14))
+                  chartCard.background = shape(card, 18)
+                  chartCard.addView(label("آخر 7 أيام", 16f, gold, true))
+                  chart = LinearLayout(this)
+                  chart.orientation = LinearLayout.HORIZONTAL
+                  chart.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  chart.gravity = Gravity.BOTTOM
+                  chartCard.addView(chart, LinearLayout.LayoutParams(-1, dp(150)).apply { topMargin = dp(10) })
+                  root.addView(chartCard, lp(12))
 
                   val addCard = LinearLayout(this)
                   addCard.orientation = LinearLayout.VERTICAL
@@ -664,16 +768,16 @@ jobs:
                           Toast.makeText(this, "تمت الإضافة", Toast.LENGTH_SHORT).show()
                       }
                   }, lp(10))
-                  root.addView(addCard, lp(14))
+                  root.addView(addCard, lp(12))
 
                   activate = button("", true) {
                       startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                   }
-                  root.addView(activate, lp(18))
+                  root.addView(activate, lp(16))
 
-                  val foot = label("حماية الحذف مفعّلة: 5 أسئلة قبل إلغاء التثبيت", 13f, "#8FB5A2")
+                  foot = label("", 13f, "#8FB5A2")
                   foot.gravity = Gravity.CENTER
-                  root.addView(foot, lp(18))
+                  root.addView(foot, lp(16))
 
                   val scroll = ScrollView(this)
                   scroll.setBackgroundColor(Color.parseColor(green))
@@ -699,8 +803,32 @@ jobs:
                   }
                   statusText.text = if (on) "الحماية مفعّلة" else "الحماية متوقفة"
                   activate.text = if (on) "إعدادات إمكانية الوصول" else "تفعيل الحماية"
-                  wordsNum.text = Words.count(this).toString()
-                  blockedNum.text = getSharedPreferences("p", 0).getInt("blocked", 0).toString()
+
+                  val d = Stats.streakDays(this)
+                  val h = Stats.streakHours(this)
+                  streakNum.text = d.toString()
+                  streakSub.text = if (d == 0) "$h ساعة حتى الآن" else "و $h ساعة"
+                  streakMsg.text = when {
+                      d == 0 -> "كل رحلة تبدأ بيوم. استمر."
+                      d < 3 -> "بداية ممتازة، لا تكسر السلسلة."
+                      d < 7 -> "أنت تبني عادة جديدة."
+                      d < 30 -> "أنت أقوى من رغبتك، كمّل."
+                      else -> "ما شاء الله، ثبّتك الله واستمر."
+                  }
+
+                  todayNum.text = Stats.dayCount(this, 0).toString()
+                  totalNum.text = Stats.total(this).toString()
+                  bestNum.text = Stats.best(this).toString()
+
+                  chart.removeAllViews()
+                  for (off in 6 downTo 0) {
+                      val cal = Calendar.getInstance()
+                      cal.add(Calendar.DAY_OF_YEAR, -off)
+                      val name = dayNames[cal.get(Calendar.DAY_OF_WEEK) - 1]
+                      chart.addView(column(Stats.dayCount(this, off), name), LinearLayout.LayoutParams(0, -2, 1f))
+                  }
+
+                  foot.text = Words.count(this).toString() + " كلمة محمية • 5 أسئلة قبل إلغاء التثبيت"
               }
           }
           EOF
