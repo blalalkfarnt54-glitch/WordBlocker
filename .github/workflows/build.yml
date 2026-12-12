@@ -17,8 +17,10 @@ jobs:
         run: |
           P=$PWD/proj
           D=$P/app/src/main/java/com/example/wordguard
-          mkdir -p $D $P/app/src/main/res/xml $P/app/src/main/res/values $P/app/src/main/res/drawable $P/app/src/main/res/mipmap-anydpi-v26
+          mkdir -p $D $P/app/src/main/res/xml $P/app/src/main/res/values $P/app/src/main/res/drawable $P/app/src/main/res/mipmap-anydpi-v26 $P/app/src/main/assets
           cd $P
+          curl -L --fail -o app/src/main/assets/nudenet.tflite https://huggingface.co/enaser/blurguard-models/resolve/main/nudenet_320n_640_fp16.tflite
+          test $(stat -c%s app/src/main/assets/nudenet.tflite) -gt 1000000
           cat > settings.gradle.kts <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -44,14 +46,18 @@ jobs:
                   applicationId = "com.example.wordguard"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 7
-                  versionName = "1.6"
+                  versionCode = 8
+                  versionName = "1.7"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
               kotlinOptions { jvmTarget = "17" }
+              androidResources { noCompress.add("tflite") }
+          }
+          dependencies {
+              implementation("com.google.ai.edge.litert:litert:1.4.2")
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -89,13 +95,14 @@ jobs:
               android:accessibilityEventTypes="typeViewTextChanged|typeViewTextSelectionChanged|typeWindowContentChanged|typeWindowStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:canRetrieveWindowContent="true"
+              android:canTakeScreenshot="true"
               android:notificationTimeout="0"
               android:description="@string/service_desc" />
           EOF
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
               <string name="app_name">حارس الكلمات</string>
-              <string name="service_desc">يراقب خانات الكتابة والبحث ويمسح الكتابة ويرجعك للشاشة الرئيسية عند كتابة كلمة ممنوعة، ويسألك أسئلة قبل السماح بحذف التطبيق. لا يخزّن ولا يرسل أي نص.</string>
+              <string name="service_desc">يراقب خانات الكتابة والبحث ويمسح الكتابة ويرجعك للشاشة الرئيسية عند كتابة كلمة ممنوعة، ويفحص لقطات الشاشة داخل تطبيقات الفيديو والصور، ويسألك أسئلة قبل السماح بحذف التطبيق. لا يخزّن ولا يرسل أي نص أو صورة.</string>
           </resources>
           EOF
           cat > app/src/main/res/values/colors.xml <<'EOF'
@@ -277,89 +284,181 @@ jobs:
               }
           }
           EOF
+          cat > $D/Vision.kt <<'EOF'
+          package com.example.wordguard
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Rect
+          import com.google.ai.edge.litert.Interpreter
+          import java.io.FileInputStream
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.nio.channels.FileChannel
+
+          object Vision {
+              private const val S = 640
+              private var ip: Interpreter? = null
+              private val strong = intArrayOf(2, 3, 4, 6, 14)
+              private val soft = intArrayOf(0, 15, 16, 17)
+
+              private fun load(ctx: Context): Interpreter {
+                  ip?.let { return it }
+                  val fd = ctx.assets.openFd("nudenet.tflite")
+                  val map = FileInputStream(fd.fileDescriptor).channel
+                      .map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+                  val n = Interpreter(map, Interpreter.Options().setNumThreads(2))
+                  ip = n
+                  return n
+              }
+
+              @Synchronized
+              fun isUnsafe(ctx: Context, src: Bitmap): Boolean {
+                  val m = load(ctx)
+                  val sp = ctx.getSharedPreferences("p", 0)
+                  val ts = sp.getFloat("thr_strong", 0.45f)
+                  val tf = sp.getFloat("thr_soft", 0.60f)
+                  val sc = minOf(S.toFloat() / src.width, S.toFloat() / src.height)
+                  val w = (src.width * sc).toInt()
+                  val h = (src.height * sc).toInt()
+                  val sq = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888)
+                  val cv = Canvas(sq)
+                  cv.drawColor(Color.rgb(114, 114, 114))
+                  val x = (S - w) / 2
+                  val y = (S - h) / 2
+                  cv.drawBitmap(src, null, Rect(x, y, x + w, y + h), Paint(Paint.FILTER_BITMAP_FLAG))
+                  val px = IntArray(S * S)
+                  sq.getPixels(px, 0, S, 0, 0, S, S)
+                  val bb = ByteBuffer.allocateDirect(S * S * 3 * 4).order(ByteOrder.nativeOrder())
+                  for (p in px) {
+                      bb.putFloat(((p shr 16) and 255) / 255f)
+                      bb.putFloat(((p shr 8) and 255) / 255f)
+                      bb.putFloat((p and 255) / 255f)
+                  }
+                  bb.rewind()
+                  val sh = m.getOutputTensor(0).shape()
+                  val cf = sh[1] < sh[2]
+                  val out = Array(1) { Array(sh[1]) { FloatArray(sh[2]) } }
+                  m.run(bb, out)
+                  val nc = (if (cf) sh[1] else sh[2]) - 4
+                  val n = if (cf) sh[2] else sh[1]
+                  for (i in 0 until n) {
+                      for (c in strong) if (c < nc && (if (cf) out[0][4 + c][i] else out[0][i][4 + c]) >= ts) return true
+                      for (c in soft) if (c < nc && (if (cf) out[0][4 + c][i] else out[0][i][4 + c]) >= tf) return true
+                  }
+                  return false
+              }
+          }
+          EOF
           cat > $D/Quiz.kt <<'EOF'
           package com.example.wordguard
 
           import kotlin.random.Random
 
-          class Q(val text: String, val options: List<String>, val answer: Int)
+          class Q(val text: String, val options: List<String>, val answer: Int, val num: Double? = null)
 
           object Quiz {
-              private fun build(text: String, correct: String, wrong: List<String>): Q {
-                  val all = (listOf(correct) + wrong).distinct().shuffled()
+              private fun mc(text: String, correct: String, wrong: List<String>): Q {
+                  val all = (listOf(correct) + wrong).shuffled()
                   return Q(text, all, all.indexOf(correct))
               }
 
-              private fun numQ(text: String, ans: Int, deltas: List<Int> = listOf(10, -10, 1, -1, 100, -100, 20, -20)): Q {
-                  val wrong = deltas.shuffled().map { ans + it }.filter { it > 0 }.take(3).map { it.toString() }
-                  return build(text, ans.toString(), wrong)
-              }
+              private fun calc(text: String, ans: Int) = Q(text, emptyList(), -1, ans.toDouble())
 
-              private fun mult(): Q {
-                  val a = Random.nextInt(23, 90)
-                  val b = Random.nextInt(12, 50)
-                  return numQ("كم ناتج ${a} × ${b} ؟", a * b)
-              }
+              private fun rnd(a: Int, b: Int) = Random.nextInt(a, b + 1)
 
-              private fun percent(): Q {
-                  val p = listOf(15, 25, 35, 45, 65, 75, 85).random()
-                  val k = Random.nextInt(10, 200)
-                  return numQ("كم يساوي ${p}% من ${k * 20} ؟", p * k / 5, listOf(5, -5, 10, -10, 15, -15, 20))
-              }
+              private fun <T> pick(vararg x: T): T = x.random()
 
-              private fun equation(): Q {
-                  val x = Random.nextInt(5, 41)
-                  val a = Random.nextInt(5, 10)
-                  val c = Random.nextInt(2, a)
-                  val b = Random.nextInt(3, (a - c) * x)
-                  val d = (a - c) * x - b
-                  return numQ("إذا كان ${a}س − ${b} = ${c}س + ${d} فكم قيمة س ؟", x, listOf(1, -1, 2, -2, 3, -3, 5))
-              }
-
-              private fun squares(): Q {
-                  val a = Random.nextInt(11, 30)
-                  val b = Random.nextInt(11, 30)
-                  return numQ("كم ناتج ${a}² + ${b}² ؟", a * a + b * b)
-              }
-
-              private fun sequence(): Q {
-                  val t = mutableListOf(Random.nextInt(2, 10))
-                  repeat(4) { t.add(t.last() * 2 + 1) }
-                  val ans = t.last() * 2 + 1
-                  return numQ("ما العدد التالي: ${t.joinToString("، ")} ، ... ؟", ans, listOf(1, -1, 2, -2, 4, -4))
-              }
-
-              private fun facts(): List<Q> = listOf(
-                  build("كم عدد آيات سورة البقرة؟", "286", listOf("280", "285", "287")),
-                  build("كم عدد عظام جسم الإنسان البالغ؟", "206", listOf("196", "212", "216")),
-                  build("في أي سنة فُتحت القسطنطينية على يد محمد الفاتح؟", "1453", listOf("1258", "1517", "1492")),
-                  build("ما العدد الذري للحديد؟", "26", listOf("24", "28", "30")),
-                  build("كم يبعد القمر عن الأرض تقريباً؟", "384 ألف كم", listOf("150 ألف كم", "38 ألف كم", "3.8 مليون كم")),
-                  build("ما عاصمة أستراليا؟", "كانبرا", listOf("سيدني", "ملبورن", "بيرث")),
-                  build("كم عدد الكروموسومات في الخلية الجسدية للإنسان؟", "46", listOf("23", "44", "48")),
-                  build("ما سرعة الضوء تقريباً بالكيلومتر في الثانية؟", "300 ألف", listOf("30 ألف", "3 ملايين", "150 ألف")),
-                  build("من مؤسس الدولة الأموية؟", "معاوية بن أبي سفيان", listOf("عبد الملك بن مروان", "يزيد بن معاوية", "مروان بن الحكم")),
-                  build("في أي عام كانت معركة حطين؟", "1187م", listOf("1099م", "1260م", "1071م"))
+              private val calcs: List<() -> Q> = listOf(
+                  {
+                      val u = rnd(4, 20); val a = rnd(2, 8); val t = rnd(3, 12)
+                      calc("جسم سرعته الابتدائية $u م/ث ويتسارع بثبات $a م/ث². كم تصبح سرعته (م/ث) بعد $t ثوانٍ؟", u + a * t)
+                  },
+                  {
+                      val m = rnd(2, 10); val a = rnd(2, 6); val f = pick(5, 10, 15, 20)
+                      calc("جسم كتلته $m كغ يتحرك بتسارع $a م/ث² على سطح خشن قوة الاحتكاك عليه $f نيوتن. كم القوة الأفقية اللازمة (نيوتن)؟", m * a + f)
+                  },
+                  {
+                      val m = pick(2, 4, 6, 8, 10); val v = rnd(2, 10)
+                      calc("كم الطاقة الحركية (جول) لجسم كتلته $m كغ وسرعته $v م/ث؟", m * v * v / 2)
+                  },
+                  {
+                      val f = pick(10, 20, 30, 40, 50); val d = pick(4, 8, 12, 16, 20); val t = pick(2, 4, 5, 10)
+                      calc("قوة $f نيوتن حرّكت جسماً مسافة $d م خلال $t ثوانٍ. كم القدرة المبذولة (واط)؟", f * d / t)
+                  },
+                  {
+                      val t = rnd(2, 8)
+                      calc("يسقط جسم سقوطاً حراً من السكون (g = 10 م/ث²). كم المسافة (متر) التي يقطعها خلال $t ثوانٍ؟", 5 * t * t)
+                  },
+                  {
+                      val m1 = pick(2, 3, 4, 5); val j = pick(1, 2, 3); val m2 = m1 * j; val v = rnd(2, 8); val v1 = v * (1 + j)
+                      calc("كتلة $m1 كغ تتحرك بسرعة $v1 م/ث وتصطدم بكتلة ساكنة $m2 كغ فتلتصقان معاً. كم سرعتهما بعد التصادم (م/ث)؟", v)
+                  },
+                  {
+                      val h = rnd(2, 30)
+                      calc("كم الضغط (باسكال) الناتج عن الماء عند عمق $h م؟ (كثافة الماء 1000 كغ/م³، g = 10)", 10000 * h)
+                  },
+                  {
+                      val f1 = pick(20, 30, 40, 60); val d1 = pick(2, 3, 4, 6)
+                      val d2 = listOf(1, 2, 3, 4, 5, 8, 10, 12).filter { (f1 * d1) % it == 0 && it != d1 }.random()
+                      calc("رافعة متزنة: قوة $f1 نيوتن على بعد $d1 م من نقطة الارتكاز، وقوة ثانية على بعد $d2 م في الجهة المقابلة. كم القوة الثانية (نيوتن)؟", f1 * d1 / d2)
+                  },
+                  {
+                      val v = pick(4, 6, 8, 10)
+                      val rad = listOf(2, 3, 4, 5, 8, 10).filter { (v * v) % it == 0 }.random()
+                      calc("جسم يتحرك في دائرة نصف قطرها $rad م بسرعة ثابتة $v م/ث. كم تسارعه المركزي (م/ث²)؟", v * v / rad)
+                  },
+                  {
+                      val m = rnd(2, 20)
+                      calc("جسم كتلته $m كغ على سطح مائل زاويته 30 درجة (g = 10 وsin30 = 0.5). كم مركبة وزنه الموازية للسطح (نيوتن)؟", 5 * m)
+                  },
+                  {
+                      val v = rnd(2, 50)
+                      calc("جسم حجمه $v لتراً مغمور كلياً في الماء (كثافة الماء 1000 كغ/م³، g = 10). كم قوة الطفو (نيوتن)؟", 10 * v)
+                  },
+                  {
+                      val v = pick(10, 20, 30, 40)
+                      calc("قُذف جسم رأسياً إلى أعلى بسرعة $v م/ث (g = 10 م/ث²). كم أقصى ارتفاع يصله (متر)؟", v * v / 20)
+                  }
               )
 
-              fun make(): List<Q> {
-                  val gens: List<() -> Q> = listOf({ mult() }, { percent() }, { equation() }, { squares() }, { sequence() })
-                  val math = gens.shuffled().take(3).map { it() }
-                  return (math + facts().shuffled().take(2)).shuffled()
-              }
+              private fun mcs(): List<Q> = listOf(
+                  mc("إذا تضاعفت سرعة جسم، فإن طاقته الحركية:", "تتضاعف أربع مرات", listOf("تتضاعف مرتين", "تبقى ثابتة", "تزيد ثلاثة أمثال")),
+                  mc("ما وحدة قياس الزخم؟", "كغ·م/ث", listOf("كغ·م/ث²", "كغ·م²/ث²", "كغ/(م·ث)")),
+                  mc("عند قذف جسم أفقياً وإهمال مقاومة الهواء، تكون سرعته الأفقية:", "ثابتة", listOf("تتزايد", "تتناقص", "تساوي صفراً")),
+                  mc("أي مما يلي كمية متجهة؟", "الإزاحة", listOf("المسافة", "الزمن", "الكتلة")),
+                  mc("قانون نيوتن الأول يسمى قانون:", "القصور الذاتي", listOf("التسارع", "الفعل ورد الفعل", "الجذب العام")),
+                  mc("في التصادم المرن يكون المحفوظ:", "الزخم والطاقة الحركية معاً", listOf("الزخم فقط", "الطاقة الحركية فقط", "لا شيء منهما")),
+                  mc("جسم يتحرك بسرعة ثابتة على خط مستقيم، فمحصلة القوى المؤثرة عليه:", "تساوي صفراً", listOf("ثابتة وغير صفرية", "تتزايد مع الزمن", "تعاكس اتجاه الحركة")),
+                  mc("إذا قلّت المسافة بين كتلتين إلى النصف، فإن قوة الجذب بينهما:", "تصبح أربعة أمثال", listOf("تتضاعف مرتين", "تقل إلى النصف", "تبقى ثابتة")),
+                  mc("عزم القوة يعتمد على:", "مقدار القوة وذراعها", listOf("الكتلة والسرعة", "القدرة والزمن", "الضغط والمساحة")),
+                  mc("وحدة قياس القدرة هي:", "الواط", listOf("الجول", "النيوتن", "الباسكال")),
+                  mc("عندما يقل ارتفاع جسم يسقط سقوطاً حراً فإن طاقة وضعه:", "تتحول إلى طاقة حركية", listOf("تختفي", "تتحول إلى كتلة", "تبقى كما هي"))
+              )
+
+              fun make(): List<Q> =
+                  (calcs.shuffled().take(3).map { it() } + mcs().shuffled().take(2)).shuffled()
           }
           EOF
           cat > $D/GuardService.kt <<'EOF'
           package com.example.wordguard
 
           import android.accessibilityservice.AccessibilityService
+          import android.graphics.Bitmap
           import android.graphics.Color
           import android.graphics.PixelFormat
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
           import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.PowerManager
           import android.os.SystemClock
+          import android.view.Display
           import android.view.Gravity
           import android.view.View
           import android.view.WindowManager
@@ -377,6 +476,23 @@ jobs:
               private var quizView: LinearLayout? = null
               private var questions: List<Q> = emptyList()
               private var qi = 0
+              private var input = ""
+              private var box: TextView? = null
+
+              private val visionHandler = Handler(Looper.getMainLooper())
+              private var visionBusy = false
+              private val visionApps = listOf(
+                  "youtube", "instagram", "tiktok", "musically", "ss.android.ugc", "telegram", "challegram",
+                  "facebook", "snapchat", "twitter", "pinterest", "reddit", "capcut", "lvoverseas", "snaptube",
+                  "chrome", "googlequicksearchbox", "firefox", "emmx", "browser", "kwai", "video.like",
+                  "twitch", "vimeo", "dailymotion", "whatsapp"
+              )
+              private val visionTick = object : Runnable {
+                  override fun run() {
+                      visionScan()
+                      visionHandler.postDelayed(this, 1500)
+                  }
+              }
 
               private val stopKeys = listOf("force stop", "ايقاف اجباري", "فرض الايقاف", "ايقاف قسري", "ايقاف الاجباري")
               private val removeKeys = listOf("uninstall", "الغاء تثبيت", "الغاء التثبيت", "ازالة التثبيت", "حذف هذا", "ازالة هذا", "delete this", "remove this")
@@ -384,6 +500,59 @@ jobs:
               private fun prefs() = getSharedPreferences("p", 0)
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
               private fun norm(s: String) = s.lowercase().replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  visionHandler.removeCallbacks(visionTick)
+                  visionHandler.postDelayed(visionTick, 3000)
+              }
+
+              private fun visionScan() {
+                  if (Build.VERSION.SDK_INT < 30 || visionBusy || quizView != null) return
+                  if (!prefs().getBoolean("vision", true)) return
+                  val pm = getSystemService(PowerManager::class.java)
+                  if (pm == null || !pm.isInteractive) return
+                  val pkg = rootInActiveWindow?.packageName?.toString() ?: return
+                  if (visionApps.none { pkg.contains(it) }) return
+                  visionBusy = true
+                  try {
+                      takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor,
+                          object : AccessibilityService.TakeScreenshotCallback {
+                              override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                                  var bmp: Bitmap? = null
+                                  try {
+                                      val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                                      bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                                      r.hardwareBuffer.close()
+                                  } catch (_: Throwable) {}
+                                  val b = bmp
+                                  if (b == null) { visionBusy = false; return }
+                                  Thread {
+                                      try {
+                                          val bad = Vision.isUnsafe(this@GuardService, b)
+                                          val sp = prefs()
+                                          sp.edit().putInt("scans", sp.getInt("scans", 0) + 1).putString("verr", "").apply()
+                                          if (bad) visionHandler.post { visionPunish() }
+                                      } catch (t: Throwable) {
+                                          prefs().edit().putString("verr", t.toString().take(90)).apply()
+                                      }
+                                      visionBusy = false
+                                  }.start()
+                              }
+
+                              override fun onFailure(code: Int) { visionBusy = false }
+                          })
+                  } catch (_: Throwable) { visionBusy = false }
+              }
+
+              private fun visionPunish() {
+                  val now = SystemClock.elapsedRealtime()
+                  if (now - lastAction < 4000) return
+                  lastAction = now
+                  Stats.record(this)
+                  performGlobalAction(GLOBAL_ACTION_HOME)
+                  Toast.makeText(this, "تم إيقاف المحتوى", Toast.LENGTH_SHORT).show()
+              }
 
               override fun onAccessibilityEvent(e: AccessibilityEvent?) {
                   if (e == null) return
@@ -463,7 +632,7 @@ jobs:
                   ll.orientation = LinearLayout.VERTICAL
                   ll.gravity = Gravity.CENTER
                   ll.setBackgroundColor(Color.parseColor("#0B3D2E"))
-                  ll.setPadding(dp(24), dp(24), dp(24), dp(24))
+                  ll.setPadding(dp(20), dp(20), dp(20), dp(20))
                   ll.layoutDirection = View.LAYOUT_DIRECTION_RTL
                   val lp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT,
@@ -483,6 +652,7 @@ jobs:
               private fun render() {
                   val ll = quizView ?: return
                   ll.removeAllViews()
+                  input = ""
                   val q = questions[qi]
 
                   fun tv(t: String, size: Float, color: String, bold: Boolean): TextView {
@@ -495,32 +665,79 @@ jobs:
                       return v
                   }
                   fun margin(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
-
-                  ll.addView(tv("وَنَهَى النَّفْسَ عَنِ الْهَوَىٰ", 22f, "#F5D78E", true), margin(0))
-                  ll.addView(tv("سؤال ${qi + 1} من ${questions.size}", 15f, "#CFE3D8", false), margin(10))
-                  ll.addView(tv(q.text, 24f, "#FFFFFF", true), margin(22))
-                  q.options.forEachIndexed { i, o ->
+                  fun btn(t: String, bg: String, fg: String, size: Float): Button {
                       val b = Button(this)
-                      b.text = o
+                      b.text = t
                       b.isAllCaps = false
-                      b.textSize = 18f
-                      b.setTextColor(Color.parseColor("#0B3D2E"))
+                      b.textSize = size
+                      b.setTextColor(Color.parseColor(fg))
                       b.background = GradientDrawable().apply {
+                          setColor(Color.parseColor(bg))
+                          cornerRadius = dp(14).toFloat()
+                      }
+                      return b
+                  }
+
+                  ll.addView(tv("وَنَهَى النَّفْسَ عَنِ الْهَوَىٰ", 20f, "#F5D78E", true), margin(0))
+                  ll.addView(tv("سؤال ${qi + 1} من ${questions.size}", 14f, "#CFE3D8", false), margin(6))
+                  ll.addView(tv(q.text, 20f, "#FFFFFF", true), margin(16))
+
+                  if (q.num == null) {
+                      q.options.forEachIndexed { i, o ->
+                          val b = btn(o, "#F5D78E", "#0B3D2E", 17f)
+                          b.setOnClickListener { answer(i) }
+                          ll.addView(b, margin(10))
+                      }
+                  } else {
+                      val bx = tv("", 30f, "#0B3D2E", true)
+                      bx.background = GradientDrawable().apply {
                           setColor(Color.parseColor("#F5D78E"))
                           cornerRadius = dp(14).toFloat()
                       }
-                      b.setOnClickListener { answer(i) }
-                      ll.addView(b, margin(12))
+                      bx.setPadding(dp(12), dp(12), dp(12), dp(12))
+                      box = bx
+                      ll.addView(bx, margin(16))
+                      val rows = listOf(
+                          listOf("7", "8", "9"), listOf("4", "5", "6"),
+                          listOf("1", "2", "3"), listOf("⌫", "0", "تأكيد")
+                      )
+                      for (row in rows) {
+                          val rl = LinearLayout(this)
+                          rl.orientation = LinearLayout.HORIZONTAL
+                          rl.layoutDirection = View.LAYOUT_DIRECTION_LTR
+                          for (k in row) {
+                              val ok = k == "تأكيد"
+                              val b = btn(k, if (ok) "#4CAF50" else "#12503C", if (ok) "#FFFFFF" else "#F5D78E", 20f)
+                              b.setOnClickListener { key(k) }
+                              rl.addView(b, LinearLayout.LayoutParams(0, dp(56), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+                          }
+                          ll.addView(rl, margin(0))
+                      }
                   }
               }
 
-              private fun answer(i: Int) {
-                  if (i == questions[qi].answer) {
-                      qi++
-                      if (qi >= questions.size) passQuiz() else render()
-                  } else {
-                      failQuiz()
+              private fun key(k: String) {
+                  when (k) {
+                      "⌫" -> input = input.dropLast(1)
+                      "تأكيد" -> { submit(); return }
+                      else -> if (input.length < 8) input += k
                   }
+                  box?.text = input
+              }
+
+              private fun submit() {
+                  val v = input.toDoubleOrNull() ?: return
+                  val ans = questions[qi].num ?: return
+                  if (kotlin.math.abs(v - ans) <= 0.01) next() else failQuiz()
+              }
+
+              private fun answer(i: Int) {
+                  if (i == questions[qi].answer) next() else failQuiz()
+              }
+
+              private fun next() {
+                  qi++
+                  if (qi >= questions.size) passQuiz() else render()
               }
 
               private fun passQuiz() {
@@ -540,6 +757,7 @@ jobs:
                   val v = quizView ?: return
                   try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(v) } catch (_: Exception) {}
                   quizView = null
+                  box = null
               }
 
               private fun clearNode(n: AccessibilityNodeInfo) {
@@ -573,6 +791,7 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
+                  visionHandler.removeCallbacks(visionTick)
                   removeQuiz()
               }
           }
@@ -585,6 +804,7 @@ jobs:
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.os.Build
           import android.os.Bundle
           import android.provider.Settings
           import android.view.Gravity
@@ -608,6 +828,7 @@ jobs:
               private lateinit var bestNum: TextView
               private lateinit var chart: LinearLayout
               private lateinit var foot: TextView
+              private lateinit var visionLine: TextView
               private lateinit var activate: Button
 
               private val green = "#0B3D2E"
@@ -779,6 +1000,10 @@ jobs:
                   foot.gravity = Gravity.CENTER
                   root.addView(foot, lp(16))
 
+                  visionLine = label("", 12f, "#8FB5A2")
+                  visionLine.gravity = Gravity.CENTER
+                  root.addView(visionLine, lp(6))
+
                   val scroll = ScrollView(this)
                   scroll.setBackgroundColor(Color.parseColor(green))
                   scroll.addView(root)
@@ -829,158 +1054,21 @@ jobs:
                   }
 
                   foot.text = Words.count(this).toString() + " كلمة محمية • 5 أسئلة قبل إلغاء التثبيت"
+
+                  val sp = getSharedPreferences("p", 0)
+                  val err = sp.getString("verr", "") ?: ""
+                  visionLine.text = when {
+                      Build.VERSION.SDK_INT < 30 -> "فحص الصور يحتاج أندرويد 11 أو أحدث"
+                      err.isNotEmpty() -> "خطأ فحص الصور: $err"
+                      else -> "فحص الصور: " + sp.getInt("scans", 0) + " لقطة تم فحصها"
+                  }
               }
           }
           EOF
-            - name: Add vision
+      - name: Build
         working-directory: proj
-        run: |
-          mkdir -p app/src/main/assets
-          curl -L --fail -o app/src/main/assets/nudenet.tflite https://huggingface.co/enaser/blurguard-models/resolve/main/nudenet_320n_640_fp16.tflite
-          test $(stat -c%s app/src/main/assets/nudenet.tflite) -gt 1000000
-          cat > app/src/main/java/com/example/wordguard/Vision.kt <<'EOF'
-          package com.example.wordguard
-
-          import android.content.Context
-          import android.graphics.Bitmap
-          import android.graphics.Canvas
-          import android.graphics.Color
-          import android.graphics.Paint
-          import android.graphics.Rect
-          import com.google.ai.edge.litert.Interpreter
-          import java.io.FileInputStream
-          import java.nio.ByteBuffer
-          import java.nio.ByteOrder
-          import java.nio.channels.FileChannel
-
-          object Vision {
-              private const val S = 640
-              private var ip: Interpreter? = null
-              private val strong = intArrayOf(2, 3, 4, 6, 14)
-              private val soft = intArrayOf(0, 15, 16, 17)
-
-              private fun load(ctx: Context): Interpreter {
-                  ip?.let { return it }
-                  val fd = ctx.assets.openFd("nudenet.tflite")
-                  val map = FileInputStream(fd.fileDescriptor).channel
-                      .map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
-                  val n = Interpreter(map, Interpreter.Options().setNumThreads(2))
-                  ip = n
-                  return n
-              }
-
-              @Synchronized
-              fun isUnsafe(ctx: Context, src: Bitmap): Boolean {
-                  val m = load(ctx)
-                  val sp = ctx.getSharedPreferences("p", 0)
-                  val ts = sp.getFloat("thr_strong", 0.45f)
-                  val tf = sp.getFloat("thr_soft", 0.60f)
-                  val sc = minOf(S.toFloat() / src.width, S.toFloat() / src.height)
-                  val w = (src.width * sc).toInt()
-                  val h = (src.height * sc).toInt()
-                  val sq = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888)
-                  val cv = Canvas(sq)
-                  cv.drawColor(Color.rgb(114, 114, 114))
-                  val x = (S - w) / 2
-                  val y = (S - h) / 2
-                  cv.drawBitmap(src, null, Rect(x, y, x + w, y + h), Paint(Paint.FILTER_BITMAP_FLAG))
-                  val px = IntArray(S * S)
-                  sq.getPixels(px, 0, S, 0, 0, S, S)
-                  val bb = ByteBuffer.allocateDirect(S * S * 3 * 4).order(ByteOrder.nativeOrder())
-                  for (p in px) {
-                      bb.putFloat(((p shr 16) and 255) / 255f)
-                      bb.putFloat(((p shr 8) and 255) / 255f)
-                      bb.putFloat((p and 255) / 255f)
-                  }
-                  bb.rewind()
-                  val sh = m.getOutputTensor(0).shape()
-                  val cf = sh[1] < sh[2]
-                  val out = Array(1) { Array(sh[1]) { FloatArray(sh[2]) } }
-                  m.run(bb, out)
-                  val nc = (if (cf) sh[1] else sh[2]) - 4
-                  val n = if (cf) sh[2] else sh[1]
-                  for (i in 0 until n) {
-                      for (c in strong) if (c < nc && (if (cf) out[0][4 + c][i] else out[0][i][4 + c]) >= ts) return true
-                      for (c in soft) if (c < nc && (if (cf) out[0][4 + c][i] else out[0][i][4 + c]) >= tf) return true
-                  }
-                  return false
-              }
-          }
-          EOF
-          python3 - <<'PY'
-          import re
-          p = 'app/build.gradle.kts'
-          s = open(p).read()
-          s = s.replace('kotlinOptions { jvmTarget = "17" }', 'kotlinOptions { jvmTarget = "17" }\n    androidResources { noCompress.add("tflite") }')
-          s += '\ndependencies {\n    implementation("com.google.ai.edge.litert:litert:1.4.2")\n}\n'
-          open(p, 'w').write(s)
-
-          p = 'app/src/main/res/xml/accessibility_config.xml'
-          s = open(p).read()
-          s = s.replace('android:notificationTimeout="0"', 'android:notificationTimeout="0"\n    android:canTakeScreenshot="true"')
-          open(p, 'w').write(s)
-
-          BLOCK = '''
-              private val visionHandler = android.os.Handler(android.os.Looper.getMainLooper())
-              private var visionBusy = false
-              private val visionTick = object : Runnable {
-                  override fun run() {
-                      visionScan()
-                      visionHandler.postDelayed(this, 1500)
-                  }
-              }
-
-              override fun onServiceConnected() {
-                  super.onServiceConnected()
-                  visionHandler.removeCallbacks(visionTick)
-                  visionHandler.postDelayed(visionTick, 3000)
-              }
-
-              private fun visionScan() {
-                  if (Build.VERSION.SDK_INT < 30 || visionBusy || quizView != null) return
-                  if (!prefs().getBoolean("vision", true)) return
-                  val pm = getSystemService(android.os.PowerManager::class.java)
-                  if (pm == null || !pm.isInteractive) return
-                  visionBusy = true
-                  try {
-                      takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor,
-                          object : AccessibilityService.TakeScreenshotCallback {
-                              override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
-                                  var bmp: android.graphics.Bitmap? = null
-                                  try {
-                                      val hw = android.graphics.Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
-                                      bmp = hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-                                      r.hardwareBuffer.close()
-                                  } catch (_: Throwable) {}
-                                  val b = bmp
-                                  if (b == null) { visionBusy = false; return }
-                                  Thread {
-                                      try {
-                                          if (Vision.isUnsafe(this@GuardService, b)) visionHandler.post { visionPunish() }
-                                      } catch (_: Throwable) {}
-                                      visionBusy = false
-                                  }.start()
-                              }
-
-                              override fun onFailure(code: Int) { visionBusy = false }
-                          })
-                  } catch (_: Throwable) { visionBusy = false }
-              }
-
-              private fun visionPunish() {
-                  val now = SystemClock.elapsedRealtime()
-                  if (now - lastAction < 4000) return
-                  lastAction = now
-                  Stats.record(this)
-                  performGlobalAction(GLOBAL_ACTION_HOME)
-                  Toast.makeText(this, "تم إيقاف المحتوى", Toast.LENGTH_SHORT).show()
-              }
-          '''
-          p = 'app/src/main/java/com/example/wordguard/GuardService.kt'
-          s = open(p).read()
-          s = re.sub(r'private var qi = 0\n', lambda m: m.group(0) + BLOCK, s, count=1)
-          assert 'visionTick' in s
-          open(p, 'w').write(s)
-          PY
-      
-
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WordGuard-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
