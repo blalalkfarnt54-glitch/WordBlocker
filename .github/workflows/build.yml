@@ -15,8 +15,8 @@ jobs:
           gradle-version: 8.7
       - name: Generate project
         run: |
-          P=proj
-          D=$PWD/app/src/main/java/com/example/wordguard
+          P=$PWD/proj
+          D=$P/app/src/main/java/com/example/wordguard
           mkdir -p $D $P/app/src/main/res/xml $P/app/src/main/res/values
           cd $P
           cat > settings.gradle.kts <<'EOF'
@@ -222,7 +222,10 @@ jobs:
                   when (e.eventType) {
                       AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
                       AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
-                          if (Words.isBlocked(this, e.text.joinToString(" "))) punish(e.source)
+                          val src = e.source
+                          if (src == null || !src.isEditable || src.isPassword) return
+                          val txt = e.text.joinToString(" ")
+                          if (txt.length <= 120 && Words.isBlocked(this, txt)) punish(src)
                           else if (focusedBlocked(false)) punish(null)
                       }
                       AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
@@ -246,7 +249,7 @@ jobs:
                   if (f.isPassword) return false
                   if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText) return false
                   val t = f.text?.toString() ?: return false
-                  if (!Words.isBlocked(this, t)) return false
+                  if (t.length > 120 || !Words.isBlocked(this, t)) return false
                   if (clear) clearNode(f)
                   return true
               }
