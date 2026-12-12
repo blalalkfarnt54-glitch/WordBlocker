@@ -832,10 +832,155 @@ jobs:
               }
           }
           EOF
-      - name: Build
+            - name: Add vision
         working-directory: proj
-        run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: WordGuard-apk
-          path: proj/app/build/outputs/apk/debug/*.apk
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L --fail -o app/src/main/assets/nudenet.tflite https://huggingface.co/enaser/blurguard-models/resolve/main/nudenet_320n_640_fp16.tflite
+          test $(stat -c%s app/src/main/assets/nudenet.tflite) -gt 1000000
+          cat > app/src/main/java/com/example/wordguard/Vision.kt <<'EOF'
+          package com.example.wordguard
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Rect
+          import com.google.ai.edge.litert.Interpreter
+          import java.io.FileInputStream
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.nio.channels.FileChannel
+
+          object Vision {
+              private const val S = 640
+              private var ip: Interpreter? = null
+              private val strong = intArrayOf(2, 3, 4, 6, 14)
+              private val soft = intArrayOf(0, 15, 16, 17)
+
+              private fun load(ctx: Context): Interpreter {
+                  ip?.let { return it }
+                  val fd = ctx.assets.openFd("nudenet.tflite")
+                  val map = FileInputStream(fd.fileDescriptor).channel
+                      .map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+                  val n = Interpreter(map, Interpreter.Options().setNumThreads(2))
+                  ip = n
+                  return n
+              }
+
+              @Synchronized
+              fun isUnsafe(ctx: Context, src: Bitmap): Boolean {
+                  val m = load(ctx)
+                  val sp = ctx.getSharedPreferences("p", 0)
+                  val ts = sp.getFloat("thr_strong", 0.45f)
+                  val tf = sp.getFloat("thr_soft", 0.60f)
+                  val sc = minOf(S.toFloat() / src.width, S.toFloat() / src.height)
+                  val w = (src.width * sc).toInt()
+                  val h = (src.height * sc).toInt()
+                  val sq = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888)
+                  val cv = Canvas(sq)
+                  cv.drawColor(Color.rgb(114, 114, 114))
+                  val x = (S - w) / 2
+                  val y = (S - h) / 2
+                  cv.drawBitmap(src, null, Rect(x, y, x + w, y + h), Paint(Paint.FILTER_BITMAP_FLAG))
+                  val px = IntArray(S * S)
+                  sq.getPixels(px, 0, S, 0, 0, S, S)
+                  val bb = ByteBuffer.allocateDirect(S * S * 3 * 4).order(ByteOrder.nativeOrder())
+                  for (p in px) {
+                      bb.putFloat(((p shr 16) and 255) / 255f)
+                      bb.putFloat(((p shr 8) and 255) / 255f)
+                      bb.putFloat((p and 255) / 255f)
+                  }
+                  bb.rewind()
+                  val sh = m.getOutputTensor(0).shape()
+                  val cf = sh[1] < sh[2]
+                  val out = Array(1) { Array(sh[1]) { FloatArray(sh[2]) } }
+                  m.run(bb, out)
+                  val nc = (if (cf) sh[1] else sh[2]) - 4
+                  val n = if (cf) sh[2] else sh[1]
+                  for (i in 0 until n) {
+                      for (c in strong) if (c < nc && (if (cf) out[0][4 + c][i] else out[0][i][4 + c]) >= ts) return true
+                      for (c in soft) if (c < nc && (if (cf) out[0][4 + c][i] else out[0][i][4 + c]) >= tf) return true
+                  }
+                  return false
+              }
+          }
+          EOF
+          python3 - <<'PY'
+          import re
+          p = 'app/build.gradle.kts'
+          s = open(p).read()
+          s = s.replace('kotlinOptions { jvmTarget = "17" }', 'kotlinOptions { jvmTarget = "17" }\n    androidResources { noCompress.add("tflite") }')
+          s += '\ndependencies {\n    implementation("com.google.ai.edge.litert:litert:1.4.2")\n}\n'
+          open(p, 'w').write(s)
+
+          p = 'app/src/main/res/xml/accessibility_config.xml'
+          s = open(p).read()
+          s = s.replace('android:notificationTimeout="0"', 'android:notificationTimeout="0"\n    android:canTakeScreenshot="true"')
+          open(p, 'w').write(s)
+
+          BLOCK = '''
+              private val visionHandler = android.os.Handler(android.os.Looper.getMainLooper())
+              private var visionBusy = false
+              private val visionTick = object : Runnable {
+                  override fun run() {
+                      visionScan()
+                      visionHandler.postDelayed(this, 1500)
+                  }
+              }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  visionHandler.removeCallbacks(visionTick)
+                  visionHandler.postDelayed(visionTick, 3000)
+              }
+
+              private fun visionScan() {
+                  if (Build.VERSION.SDK_INT < 30 || visionBusy || quizView != null) return
+                  if (!prefs().getBoolean("vision", true)) return
+                  val pm = getSystemService(android.os.PowerManager::class.java)
+                  if (pm == null || !pm.isInteractive) return
+                  visionBusy = true
+                  try {
+                      takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor,
+                          object : AccessibilityService.TakeScreenshotCallback {
+                              override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                                  var bmp: android.graphics.Bitmap? = null
+                                  try {
+                                      val hw = android.graphics.Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                                      bmp = hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                                      r.hardwareBuffer.close()
+                                  } catch (_: Throwable) {}
+                                  val b = bmp
+                                  if (b == null) { visionBusy = false; return }
+                                  Thread {
+                                      try {
+                                          if (Vision.isUnsafe(this@GuardService, b)) visionHandler.post { visionPunish() }
+                                      } catch (_: Throwable) {}
+                                      visionBusy = false
+                                  }.start()
+                              }
+
+                              override fun onFailure(code: Int) { visionBusy = false }
+                          })
+                  } catch (_: Throwable) { visionBusy = false }
+              }
+
+              private fun visionPunish() {
+                  val now = SystemClock.elapsedRealtime()
+                  if (now - lastAction < 4000) return
+                  lastAction = now
+                  Stats.record(this)
+                  performGlobalAction(GLOBAL_ACTION_HOME)
+                  Toast.makeText(this, "تم إيقاف المحتوى", Toast.LENGTH_SHORT).show()
+              }
+          '''
+          p = 'app/src/main/java/com/example/wordguard/GuardService.kt'
+          s = open(p).read()
+          s = re.sub(r'private var qi = 0\n', lambda m: m.group(0) + BLOCK, s, count=1)
+          assert 'visionTick' in s
+          open(p, 'w').write(s)
+          PY
+      
+
