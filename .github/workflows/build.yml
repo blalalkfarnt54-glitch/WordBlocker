@@ -16,12 +16,13 @@ jobs:
       - name: Generate project
         run: |
           P=proj
-          mkdir -p $P/app/src/main/java/com/example/wordblocker $P/app/src/main/res/xml $P/app/src/main/res/values
+          D=$P/app/src/main/java/com/example/wordguard
+          mkdir -p $D $P/app/src/main/res/xml $P/app/src/main/res/values
           cd $P
           cat > settings.gradle.kts <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          rootProject.name = "WordBlocker"
+          rootProject.name = "WordGuard"
           include(":app")
           EOF
           cat > build.gradle.kts <<'EOF'
@@ -37,10 +38,10 @@ jobs:
               id("org.jetbrains.kotlin.android")
           }
           android {
-              namespace = "com.example.wordblocker"
+              namespace = "com.example.wordguard"
               compileSdk = 34
               defaultConfig {
-                  applicationId = "com.example.wordblocker"
+                  applicationId = "com.example.wordguard"
                   minSdk = 24
                   targetSdk = 34
                   versionCode = 1
@@ -67,7 +68,7 @@ jobs:
                       </intent-filter>
                   </activity>
                   <service
-                      android:name=".WordBlockService"
+                      android:name=".GuardService"
                       android:exported="false"
                       android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
                       <intent-filter>
@@ -83,101 +84,232 @@ jobs:
           cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeViewTextChanged"
+              android:accessibilityEventTypes="typeViewTextChanged|typeViewTextSelectionChanged|typeWindowContentChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:canRetrieveWindowContent="true"
-              android:description="@string/service_desc"
-              android:notificationTimeout="100" />
+              android:notificationTimeout="0"
+              android:description="@string/service_desc" />
           EOF
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
-              <string name="app_name">حاجب الكلمات</string>
-              <string name="service_desc">يراقب ما تكتبه في خانات البحث ويمسحه إذا احتوى على كلمة من قائمتك الممنوعة. لا يخزّن ولا يرسل أي نص.</string>
+              <string name="app_name">حارس الكلمات</string>
+              <string name="service_desc">يراقب خانات الكتابة والبحث ويمسح الكتابة ويرجعك للشاشة الرئيسية عند كتابة كلمة ممنوعة. لا يخزّن ولا يرسل أي نص.</string>
           </resources>
           EOF
-          cat > app/src/main/java/com/example/wordblocker/WordBlockService.kt <<'EOF'
-          package com.example.wordblocker
+          cat > $D/Words.kt <<'EOF'
+          package com.example.wordguard
+
+          import android.content.Context
+          import java.text.Normalizer
+          import java.util.Locale
+
+          object Words {
+              private class Entry(val norm: String, val compact: String, val col: String?, val colC: String)
+
+              private val base: List<String> = """
+              porn|sex|xxx|nude|nsfw|hentai|erotic|onlyfans|naked|boobs|breasts|lingerie|underwear|bikini|
+              سكس|اباحي|جنس|عري|ثدي|مشهوات|ملابس داخلية|
+              ثدي النساء|انواع ثدي نساء|نساء مشلحات|نساء عاريات|صورة نساء بملابس داخلية|صور عارية|محتوى جنسي|فيديو جنسي|افلام للكبار|
+              مايا خليفا|مايا خليفة|ميا خليفة|mia khalifa|
+              آسيا كاريرا|آنا مالي|آني سبرينكل|آير فورس إيمي|أبريل أونيل|أبيلا دينجر|أريا جيوفاني|أريانا جولي|أريانا ماري|أسا أكيرا|
+              أشلين بروك|ألكسيس أموري|أليكسس تكساس|أنيكا ألبريت|أوجوست أميس|أورورا سنو|أوليفيا أولافلي|أونا زي|إلا دارلينغ|إناري فاشس|
+              إنديا سامر|إيفا أنجلينا|استاسي فالنتاين|اليكسيس فورد|امبير لين|بامبي وودز|براندي لاف|بري أولسون|بريتانى أوكونيل|بوبي ستار|
+              بوني روتن|بيبي جونز|بيفرلي لين|بيني باكس|تارا لين فوكس|تامي لين سيتش|تريستان تاورمينو|تريسي لوردز|تريسيا ديفيريو|
+              تشيلسي تشارمز|توري بلاك|توري لان|توري ويلز|تيرا باتريك|تيرا وراي|تيري ويجل|جادا فاير|جايدن جيمس|جوانا أنجيل|
+              جورجينا سبيلفين|جوليا آن|جولييت أندرسون|جيا دارلينغ|جيانا لين|جيانا مايكلز|جيسي آندروز|جيسي جين|جيسيكا جايمس|جيسيكا دريك|
+              جينا بريسلي|جينا جيمسون|جينا هيز|جينافيف جولي|جينجر لين|دارسي دولتشي|دانا دي أرموند|دانا فسبولي|داني دانييلس|ديتا فون تيسي|
+              راشيل روكس أس أس|رايلي ريد|رايلي ستيل|روبي جيويل|ريمي لاكرويكس|ساشا غري|سافانا سامسون|سامانثا سانت|ساني ليون|
+              ستورمي دانيالز|سكين دايموند|سونرايس آدامز|سوني لاين|شانيل بريستون|شاي لوف|شايلا لافو|شونا ليني|شيري سانت كلير|شيلي لوبن|عليا جانين|
+              غلوريا ليونارد|فانيسا بلو|فانيسا دل ريو|فرح أبراهام|فيكتوريا زدروك|كابري اندرسون|كارتر كروز|كارمن لوفانا|كاغني لين كارتر|كاندي كين|
+              كايتلين أشلي|كايدن كروس|كروتني جوماز|كلو جونز|كلوي شيري|كندرا سندرلاند|كيتين ناتيفيداد|كيرا ريد|كيسي كالفيرت|كيلي ماكارتي|
+              كيمبرلي كين|كيندرا لوست|لورين فيليبس|ليز تايلر|ليزا آن|ليزلي زين|ليكسي لوف|ليندا لوفليس|مادي أوريلي|ماديسون يانغ|
+              مارلين تشامبرز|مونيك ألكساندر|ميا مالكوفا|ميتلاند وارد|ميشيل مايلين|ناعومي بانكس|نونام جين|نيكول أنيستون|نيكي تايلر|نيكي هانتر|
+              نينا مرسيدس|نينا هارتلي|هايلي بيج|هيثر هنتر|هيلاري سكوت
+              """.split("|").map { it.trim() }.filter { it.isNotEmpty() }
+
+              private var cache: List<Entry> = emptyList()
+              private var cacheKey: String? = null
+
+              fun extra(ctx: Context): String = ctx.getSharedPreferences("p", 0).getString("extra", "") ?: ""
+
+              private fun all(ctx: Context): List<String> =
+                  base + extra(ctx).lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+              fun count(ctx: Context): Int = all(ctx).size
+
+              private fun entries(ctx: Context): List<Entry> {
+                  val key = extra(ctx)
+                  if (key != cacheKey) {
+                      cache = all(ctx).map {
+                          val n = normalize(it)
+                          val c = collapse(n)
+                          val cc = if (c.length >= 3) c else null
+                          Entry(n, compact(n), cc, if (cc != null) compact(cc) else "")
+                      }
+                      cacheKey = key
+                  }
+                  return cache
+              }
+
+              private fun normalize(s: String): String {
+                  var t = Normalizer.normalize(s.lowercase(Locale.ROOT), Normalizer.Form.NFKC)
+                  t = t.replace(Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060\\uFEFF]"), "")
+                  t = t.replace("\u0640", "").replace(Regex("[أإآ]"), "ا").replace('ى', 'ي')
+                      .replace('ة', 'ه').replace('ؤ', 'و').replace('ئ', 'ي')
+                  t = t.replace(Regex("[\\u064B-\\u065F\\u0670]"), "")
+                  return t.trim()
+              }
+
+              private fun compact(s: String) = s.replace(Regex("[^\\p{L}\\p{N}]"), "")
+              private fun collapse(s: String) = Regex("(.)\\1+").replace(s, "\$1")
+              private fun leet(s: String) = s.replace('0', 'o').replace('1', 'i').replace('3', 'e')
+                  .replace('4', 'a').replace('5', 's').replace('7', 't')
+
+              private fun standalone(text: String, target: String): Boolean {
+                  if (target.isEmpty()) return false
+                  var i = text.indexOf(target)
+                  while (i >= 0) {
+                      val end = i + target.length
+                      val l = i == 0 || !text[i - 1].isLetterOrDigit()
+                      val r = end == text.length || !text[end].isLetterOrDigit()
+                      if (l && r) return true
+                      i = text.indexOf(target, i + 1)
+                  }
+                  return false
+              }
+
+              fun isBlocked(ctx: Context, s: String?): Boolean {
+                  if (s.isNullOrBlank()) return false
+                  val n = normalize(s)
+                  if (n.isEmpty()) return false
+                  val l = leet(n)
+                  val v = listOf(n, l, collapse(n), collapse(l))
+                  val vc = v.map { compact(it) }
+                  for (e in entries(ctx)) {
+                      for (i in 0..1) {
+                          if (standalone(v[i], e.norm)) return true
+                          if (e.compact.isNotEmpty() && vc[i] == e.compact) return true
+                      }
+                      if (e.col != null) for (i in 2..3) {
+                          if (standalone(v[i], e.col)) return true
+                          if (vc[i] == e.colC) return true
+                      }
+                  }
+                  return false
+              }
+          }
+          EOF
+          cat > $D/GuardService.kt <<'EOF'
+          package com.example.wordguard
 
           import android.accessibilityservice.AccessibilityService
+          import android.os.Build
           import android.os.Bundle
+          import android.os.SystemClock
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityNodeInfo
           import android.widget.Toast
 
-          class WordBlockService : AccessibilityService() {
+          class GuardService : AccessibilityService() {
+              private var lastAction = 0L
+              private var lastScan = 0L
 
-              override fun onAccessibilityEvent(event: AccessibilityEvent) {
-                  if (event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
-                  val node = event.source ?: return
-                  if (!node.isEditable || node.isPassword) return
-
-                  val typed = (node.text ?: event.text.joinToString(" ")).toString().lowercase()
-                  if (typed.isBlank()) return
-
-                  val words = getSharedPreferences("prefs", MODE_PRIVATE)
-                      .getString("words", DEFAULT_WORDS)!!
-                      .lines().map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-
-                  if (words.any { typed.contains(it) }) {
-                      val args = Bundle().apply {
-                          putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  if (e == null) return
+                  if (e.packageName?.toString() == packageName) return
+                  val now = SystemClock.elapsedRealtime()
+                  if (now - lastAction < 1500) return
+                  when (e.eventType) {
+                      AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+                      AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                          if (Words.isBlocked(this, e.text.joinToString(" "))) punish(e.source)
+                          else if (focusedBlocked(false)) punish(null)
                       }
-                      node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                      Toast.makeText(this, "تم حذف الكلمة", Toast.LENGTH_SHORT).show()
+                      AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                          if (now - lastScan < 500) return
+                          lastScan = now
+                          if (focusedBlocked(false)) punish(null)
+                      }
                   }
               }
 
-              override fun onInterrupt() {}
-
-              companion object {
-                  const val DEFAULT_WORDS = "porn\nxxx\nsex\nسكس\nاباحي\nإباحي"
+              private fun clearNode(n: AccessibilityNodeInfo) {
+                  val a = Bundle()
+                  a.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                  n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, a)
               }
+
+              private fun focusedBlocked(clear: Boolean): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  if (root.packageName?.toString() == packageName) return false
+                  val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                  if (f.isPassword) return false
+                  if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText) return false
+                  val t = f.text?.toString() ?: return false
+                  if (!Words.isBlocked(this, t)) return false
+                  if (clear) clearNode(f)
+                  return true
+              }
+
+              private fun punish(src: AccessibilityNodeInfo?) {
+                  lastAction = SystemClock.elapsedRealtime()
+                  if (src != null && src.isEditable && !src.isPassword) clearNode(src)
+                  focusedBlocked(true)
+                  performGlobalAction(GLOBAL_ACTION_HOME)
+                  Toast.makeText(this, "تم حذف الكتابة", Toast.LENGTH_SHORT).show()
+              }
+
+              override fun onInterrupt() {}
           }
           EOF
-          cat > app/src/main/java/com/example/wordblocker/MainActivity.kt <<'EOF'
-          package com.example.wordblocker
+          cat > $D/MainActivity.kt <<'EOF'
+          package com.example.wordguard
 
           import android.app.Activity
           import android.content.Intent
           import android.os.Bundle
           import android.provider.Settings
-          import android.view.Gravity
-          import android.widget.*
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
 
           class MainActivity : Activity() {
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
                   val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(pad, pad, pad, pad)
 
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(pad, pad, pad, pad)
-                  }
-                  root.addView(TextView(this).apply {
-                      text = "اكتب الكلمات الممنوعة (كلمة في كل سطر):"
-                      textSize = 16f
-                  })
-                  val input = EditText(this).apply {
-                      setText(prefs.getString("words", WordBlockService.DEFAULT_WORDS))
-                      minLines = 6
-                      gravity = Gravity.TOP
-                  }
-                  root.addView(input, LinearLayout.LayoutParams(-1, 0, 1f))
+                  val info = TextView(this)
+                  info.textSize = 18f
+                  fun refresh() { info.text = "عدد الكلمات المحمية: " + Words.count(this) }
+                  refresh()
 
-                  root.addView(Button(this).apply {
-                      text = "حفظ القائمة"
-                      setOnClickListener {
-                          prefs.edit().putString("words", input.text.toString()).apply()
-                          Toast.makeText(context, "تم الحفظ", Toast.LENGTH_SHORT).show()
+                  val input = EditText(this)
+                  input.hint = "أضف كلمة خاصة (لن تظهر بعد الإضافة)"
+                  val add = Button(this)
+                  add.text = "إضافة"
+                  add.setOnClickListener {
+                      val w = input.text.toString().trim()
+                      if (w.isNotEmpty()) {
+                          getSharedPreferences("p", 0).edit()
+                              .putString("extra", Words.extra(this) + "\n" + w).apply()
+                          input.setText("")
+                          refresh()
+                          Toast.makeText(this, "تمت الإضافة", Toast.LENGTH_SHORT).show()
                       }
-                  })
-                  root.addView(Button(this).apply {
-                      text = "تفعيل الخدمة (إعدادات إمكانية الوصول)"
-                      setOnClickListener {
-                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                      }
-                  })
+                  }
+                  val act = Button(this)
+                  act.text = "تفعيل الحماية (إعدادات إمكانية الوصول)"
+                  act.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+
+                  root.addView(info)
+                  root.addView(input)
+                  root.addView(add)
+                  root.addView(act)
                   setContentView(root)
               }
           }
@@ -187,5 +319,5 @@ jobs:
         run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: WordBlocker-apk
+          name: WordGuard-apk
           path: proj/app/build/outputs/apk/debug/*.apk
