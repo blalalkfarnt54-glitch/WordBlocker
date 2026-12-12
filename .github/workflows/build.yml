@@ -44,8 +44,8 @@ jobs:
                   applicationId = "com.example.wordguard"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "1.4"
+                  versionCode = 6
+                  versionName = "1.5"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -332,7 +332,7 @@ jobs:
               private var qi = 0
 
               private val stopKeys = listOf("force stop", "ايقاف اجباري", "فرض الايقاف", "ايقاف قسري", "ايقاف الاجباري")
-              private val removeKeys = listOf("uninstall", "الغاء تثبيت", "الغاء التثبيت", "حذف هذا", "ازالة التثبيت", "ازالة هذا")
+              private val removeKeys = listOf("uninstall", "الغاء تثبيت", "الغاء التثبيت", "ازالة التثبيت", "حذف هذا", "ازالة هذا", "delete this", "remove this")
 
               private fun prefs() = getSharedPreferences("p", 0)
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -346,9 +346,9 @@ jobs:
 
                   if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                       e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-                      if (quizView == null && now - lastQuizScan > 400) {
+                      if (quizView == null && now - lastQuizScan > 300) {
                           lastQuizScan = now
-                          if (isUninstallScreen(pkg)) {
+                          if (isUninstallScreen(pkg, e)) {
                               guardUninstall()
                               return
                           }
@@ -374,24 +374,25 @@ jobs:
                   }
               }
 
-              private fun collect(n: AccessibilityNodeInfo?, sb: StringBuilder, d: Int) {
-                  if (n == null || d > 30 || sb.length > 12000) return
+              private fun collect(n: AccessibilityNodeInfo?, sb: StringBuilder, d: Int, cap: Int) {
+                  if (n == null || d > 30 || sb.length > cap) return
                   n.text?.let { sb.append(it).append(' ') }
                   n.contentDescription?.let { sb.append(it).append(' ') }
-                  for (i in 0 until n.childCount) collect(n.getChild(i), sb, d + 1)
+                  for (i in 0 until n.childCount) collect(n.getChild(i), sb, d + 1, cap)
               }
 
-              private fun isUninstallScreen(pkg: String?): Boolean {
-                  if (pkg == null) return false
-                  val installer = pkg.contains("packageinstaller")
-                  val settings = pkg.contains("settings")
-                  if (!installer && !settings) return false
-                  val root = rootInActiveWindow ?: return false
+              private fun isUninstallScreen(pkg: String?, e: AccessibilityEvent): Boolean {
+                  val isSettings = pkg != null && pkg.contains("settings")
+                  val cap = if (isSettings) 3000 else 400
                   val sb = StringBuilder()
-                  collect(root, sb, 0)
+                  e.text.forEach { sb.append(it).append(' ') }
+                  val root = rootInActiveWindow
+                  if (root != null && root.packageName?.toString() != packageName) collect(root, sb, 0, cap)
+                  if (sb.length > cap) return false
                   val t = norm(sb.toString())
                   if (!t.contains(norm(getString(R.string.app_name)))) return false
-                  return if (installer) removeKeys.any { t.contains(it) } else stopKeys.any { t.contains(it) }
+                  val keys = if (isSettings) stopKeys + removeKeys else removeKeys
+                  return keys.any { t.contains(it) }
               }
 
               private fun guardUninstall() {
