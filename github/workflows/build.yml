@@ -1,0 +1,191 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project
+        run: |
+          P=proj
+          mkdir -p $P/app/src/main/java/com/example/wordblocker $P/app/src/main/res/xml $P/app/src/main/res/values
+          cd $P
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "WordBlocker"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          printf 'org.gradle.jvmargs=-Xmx2g\nandroid.useAndroidX=false\n' > gradle.properties
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.wordblocker"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.wordblocker"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".WordBlockService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeViewTextChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">حاجب الكلمات</string>
+              <string name="service_desc">يراقب ما تكتبه في خانات البحث ويمسحه إذا احتوى على كلمة من قائمتك الممنوعة. لا يخزّن ولا يرسل أي نص.</string>
+          </resources>
+          EOF
+          cat > app/src/main/java/com/example/wordblocker/WordBlockService.kt <<'EOF'
+          package com.example.wordblocker
+
+          import android.accessibilityservice.AccessibilityService
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.Toast
+
+          class WordBlockService : AccessibilityService() {
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent) {
+                  if (event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
+                  val node = event.source ?: return
+                  if (!node.isEditable || node.isPassword) return
+
+                  val typed = (node.text ?: event.text.joinToString(" ")).toString().lowercase()
+                  if (typed.isBlank()) return
+
+                  val words = getSharedPreferences("prefs", MODE_PRIVATE)
+                      .getString("words", DEFAULT_WORDS)!!
+                      .lines().map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+
+                  if (words.any { typed.contains(it) }) {
+                      val args = Bundle().apply {
+                          putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                      }
+                      node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                      Toast.makeText(this, "تم حذف الكلمة", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              override fun onInterrupt() {}
+
+              companion object {
+                  const val DEFAULT_WORDS = "porn\nxxx\nsex\nسكس\nاباحي\nإباحي"
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordblocker/MainActivity.kt <<'EOF'
+          package com.example.wordblocker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "اكتب الكلمات الممنوعة (كلمة في كل سطر):"
+                      textSize = 16f
+                  })
+                  val input = EditText(this).apply {
+                      setText(prefs.getString("words", WordBlockService.DEFAULT_WORDS))
+                      minLines = 6
+                      gravity = Gravity.TOP
+                  }
+                  root.addView(input, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  root.addView(Button(this).apply {
+                      text = "حفظ القائمة"
+                      setOnClickListener {
+                          prefs.edit().putString("words", input.text.toString()).apply()
+                          Toast.makeText(context, "تم الحفظ", Toast.LENGTH_SHORT).show()
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "تفعيل الخدمة (إعدادات إمكانية الوصول)"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  })
+                  setContentView(root)
+              }
+          }
+          EOF
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WordBlocker-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
