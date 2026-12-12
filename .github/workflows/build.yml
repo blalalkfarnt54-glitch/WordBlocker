@@ -1094,8 +1094,11 @@ jobs:
               }
           }
           EOF
-      - name: Fix import
-        run: sed -i 's/com.google.ai.edge.litert.Interpreter/org.tensorflow.lite.Interpreter/' proj/app/src/main/java/com/example/wordguard/Vision.kt
+            - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Use new Vision
+        run: cp repo/Vision.kt proj/app/src/main/java/com/example/wordguard/Vision.kt && sed -i 's/postDelayed(this, 1500)/postDelayed(this, 800)/' proj/app/src/main/java/com/example/wordguard/GuardService.kt
       - name: Build
         working-directory: proj
         run: gradle assembleDebug
