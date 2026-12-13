@@ -20,6 +20,20 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.util.Locale
 
+object Learn {
+    fun floor(ctx: Context, min: Float): Float {
+        return min
+    }
+
+    fun judge(ctx: Context, dE: Float, dC: Float, dS: Float): Int {
+        return 0
+    }
+
+    fun setLast(ctx: Context, dE: Float, dC: Float, dS: Float) {
+        // يمكن لاحقاً حفظ القيم في SharedPreferences إذا احتجت التعلم
+    }
+}
+
 object Vision {
     // ===== أرقام الضبط =====
     private const val DEBUG = true          // غيّرها إلى false لإخفاء الأرقام
