@@ -23,13 +23,13 @@ import java.util.Locale
 object Vision {
     // ===== أرقام الضبط =====
     private const val DEBUG = true          // غيّرها إلى false لإخفاء الأرقام
-    private const val NOW_STRONG = 0.50f    // مكشوف: طلوع فوري
-    private const val PEND_STRONG = 0.30f   // مكشوف بشك: يحتاج تأكيد
-    private const val SOFT_MIN = 0.30f      // أقل درجة لفئة "مغطّى" حتى نفحص الجلد
-    private const val SKIN_MIN = 0.12f      // أقل نسبة جلد (12%)
-    private const val SKIN_HIGH = 0.30f     // جلد كثير: طلوع فوري
-    private const val NOW_SOFT_SKIN = 0.55f // مغطّى + جلد: طلوع فوري
-    private const val NOW_SOFT_ALONE = 0.70f  // بدون نموذج الجلد
+    private const val NOW_STRONG = 0.50f
+    private const val PEND_STRONG = 0.30f
+    private const val SOFT_MIN = 0.30f
+    private const val SKIN_MIN = 0.12f
+    private const val SKIN_HIGH = 0.30f
+    private const val NOW_SOFT_SKIN = 0.55f
+    private const val NOW_SOFT_ALONE = 0.70f
     private const val PEND_SOFT_ALONE = 0.55f
     private const val CONFIRM_MS = 3000L
     // =======================
@@ -187,6 +187,7 @@ object Vision {
             tiles.add(Rect(0, 0, w, h))
         }
 
+        val fl = Learn.floor(ctx, SOFT_MIN)
         var level = 0
         var why = ""
         var dE = 0f
@@ -200,23 +201,29 @@ object Vision {
             var w2 = ""
             if (bs >= NOW_STRONG) { lv = 2; w2 = fmt(bsC, bs) }
             else if (bs >= PEND_STRONG) { lv = 1; w2 = fmt(bsC, bs) }
-            if (bf >= SOFT_MIN) {
+            if (bf >= fl) {
                 val skin = skinRatio(ctx, src, r)
                 if (skin > dS) dS = skin
-                var l2 = 0
-                if (skin >= 0f) {
-                    if (skin >= SKIN_HIGH) l2 = 2
-                    else if (skin >= SKIN_MIN) l2 = if (bf >= NOW_SOFT_SKIN) 2 else 1
-                } else {
-                    l2 = if (bf >= NOW_SOFT_ALONE) 2 else if (bf >= PEND_SOFT_ALONE) 1 else 0
-                }
-                if (l2 > lv) {
-                    lv = l2
-                    w2 = fmt(bfC, bf) + " skin " + String.format(Locale.US, "%.2f", skin)
+                if (bf >= SOFT_MIN) {
+                    var l2 = 0
+                    if (skin >= 0f) {
+                        if (skin >= SKIN_HIGH) l2 = 2
+                        else if (skin >= SKIN_MIN) l2 = if (bf >= NOW_SOFT_SKIN) 2 else 1
+                    } else {
+                        l2 = if (bf >= NOW_SOFT_ALONE) 2 else if (bf >= PEND_SOFT_ALONE) 1 else 0
+                    }
+                    if (l2 > lv) {
+                        lv = l2
+                        w2 = fmt(bfC, bf) + " skin " + String.format(Locale.US, "%.2f", skin)
+                    }
                 }
             }
             if (lv > level) { level = lv; why = w2 }
         }
+
+        val verdict = Learn.judge(ctx, dE, dC, dS)
+        if (verdict == 1 && level < 2) { level = 2; why = "LEARNED" }
+        else if (verdict == -1 && dE < PEND_STRONG) level = 0
 
         if (DEBUG && (dE >= 0.20f || dC >= 0.25f)) {
             val sTxt = if (dS < -1.5f) "-" else if (dS < 0f) "n/a" else String.format(Locale.US, "%.2f", dS)
@@ -227,6 +234,7 @@ object Vision {
         if (level == 0) return false
         if (level == 2 || now - pendingAt < CONFIRM_MS) {
             pendingAt = 0L
+            Learn.setLast(ctx, dE, dC, dS)
             toast(ctx, "STOP: " + why)
             stopMedia(ctx)
             try { Thread.sleep(500) } catch (_: Throwable) {}
@@ -234,6 +242,32 @@ object Vision {
         }
         pendingAt = now
         return false
+    }
+
+    @Synchronized
+    fun measure(ctx: Context, src: Bitmap): FloatArray {
+        val m = load(ctx)
+        val w = src.width
+        val h = src.height
+        val parts = ArrayList<Rect>()
+        if (h > w + w / 4) {
+            parts.add(Rect(0, (h - w) / 2, w, (h - w) / 2 + w))
+            parts.add(Rect(0, 0, w, w))
+            parts.add(Rect(0, h - w, w, h))
+        } else {
+            parts.add(Rect(0, 0, w, h))
+        }
+        var e = 0f
+        var c = 0f
+        var s = -1f
+        for (r in parts) {
+            scan(m, src, r)
+            if (bs > e) e = bs
+            if (bf > c) c = bf
+            val sk2 = skinRatio(ctx, src, r)
+            if (sk2 > s) s = sk2
+        }
+        return floatArrayOf(e, c, s)
     }
 
     private fun scan(m: Interpreter, src: Bitmap, r: Rect) {
