@@ -6,9 +6,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.widget.Toast
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -30,6 +33,7 @@ object Vision {
     private var ip: Interpreter? = null
     private var out: Array<Array<FloatArray>>? = null
     private var pendingAt = 0L
+    private var focusReq: AudioFocusRequest? = null
     private val names = arrayOf(
         "FEMALE_GENITALIA_COVERED", "FACE_FEMALE", "BUTTOCKS_EXPOSED", "FEMALE_BREAST_EXPOSED",
         "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED", "ANUS_EXPOSED", "FEET_EXPOSED", "BELLY_COVERED",
@@ -68,6 +72,38 @@ object Vision {
 
     private fun fmt(i: Int, v: Float): String = names[i] + " " + String.format(Locale.US, "%.2f", v)
 
+    private fun pauseKeys(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun stopMedia(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setOnAudioFocusChangeListener { }
+                .build()
+            focusReq = req
+            am.requestAudioFocus(req)
+        } catch (_: Throwable) {
+        }
+        pauseKeys(ctx)
+        val h = Handler(Looper.getMainLooper())
+        h.postDelayed({ pauseKeys(ctx) }, 1200)
+        h.postDelayed({
+            try {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val r = focusReq
+                if (r != null) am.abandonAudioFocusRequest(r)
+            } catch (_: Throwable) {
+            }
+        }, 4000)
+    }
+
     @Synchronized
     fun isUnsafe(ctx: Context, src: Bitmap): Boolean {
         val m = load(ctx)
@@ -96,6 +132,8 @@ object Vision {
         if (level == 2 || now - pendingAt < CONFIRM_MS) {
             pendingAt = 0L
             toast(ctx, why)
+            stopMedia(ctx)
+            try { Thread.sleep(500) } catch (_: Throwable) {}
             return true
         }
         pendingAt = now
