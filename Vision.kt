@@ -21,19 +21,32 @@ import java.nio.channels.FileChannel
 import java.util.Locale
 
 object Vision {
-    // ===== أرقام الضبط (غيّرها حسب نتيجتك) =====
+    // ===== أرقام الضبط =====
+    private const val DEBUG = true          // غيّرها إلى false لإخفاء الأرقام
     private const val NOW_STRONG = 0.50f    // مكشوف: طلوع فوري
     private const val PEND_STRONG = 0.30f   // مكشوف بشك: يحتاج تأكيد
-    private const val NOW_SOFT = 0.70f      // لبس غير لائق بدرجة عالية: طلوع فوري
-    private const val PEND_SOFT = 0.45f     // لبس غير لائق: يحتاج تأكيد
-    private const val CONFIRM_MS = 3000L    // مدة التأكيد
-    // ===========================================
+    private const val SOFT_MIN = 0.30f      // أقل درجة لفئة "مغطّى" حتى نفحص الجلد
+    private const val SKIN_MIN = 0.12f      // أقل نسبة جلد (12%)
+    private const val SKIN_HIGH = 0.30f     // جلد كثير: طلوع فوري
+    private const val NOW_SOFT_SKIN = 0.55f // مغطّى + جلد: طلوع فوري
+    private const val NOW_SOFT_ALONE = 0.70f  // بدون نموذج الجلد
+    private const val PEND_SOFT_ALONE = 0.55f
+    private const val CONFIRM_MS = 3000L
+    // =======================
 
     private const val S = 640
+    private const val K = 256
+    private const val SKIN_CLASS = 2
+
     private var ip: Interpreter? = null
+    private var sk: Interpreter? = null
+    private var skFailed = false
     private var out: Array<Array<FloatArray>>? = null
+    private var skOut: Array<Array<Array<FloatArray>>>? = null
     private var pendingAt = 0L
     private var focusReq: AudioFocusRequest? = null
+    private var lastToast: Toast? = null
+
     private val names = arrayOf(
         "FEMALE_GENITALIA_COVERED", "FACE_FEMALE", "BUTTOCKS_EXPOSED", "FEMALE_BREAST_EXPOSED",
         "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED", "ANUS_EXPOSED", "FEET_EXPOSED", "BELLY_COVERED",
@@ -42,32 +55,47 @@ object Vision {
     )
     private val strong = intArrayOf(2, 3, 4, 6, 14)
     private val soft = intArrayOf(0, 15, 16, 17)
+
     private val sq: Bitmap = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888)
     private val cv = Canvas(sq)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val px = IntArray(S * S)
     private val bb: ByteBuffer = ByteBuffer.allocateDirect(S * S * 3 * 4).order(ByteOrder.nativeOrder())
 
+    private val skSq: Bitmap = Bitmap.createBitmap(K, K, Bitmap.Config.ARGB_8888)
+    private val skCv = Canvas(skSq)
+    private val skPx = IntArray(K * K)
+    private val skIn: ByteBuffer = ByteBuffer.allocateDirect(K * K * 3 * 4).order(ByteOrder.nativeOrder())
+
     private var bs = 0f
     private var bsC = 0
     private var bf = 0f
     private var bfC = 0
 
-    private fun load(ctx: Context): Interpreter {
-        val cur = ip
-        if (cur != null) return cur
-        val fd = ctx.assets.openFd("nudenet.tflite")
+    private fun loadModel(ctx: Context, file: String, threads: Int): Interpreter {
+        val fd = ctx.assets.openFd(file)
         val map = FileInputStream(fd.fileDescriptor).channel
             .map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
         val opts = Interpreter.Options()
-        opts.setNumThreads(4)
-        val made = Interpreter(map, opts)
+        opts.setNumThreads(threads)
+        return Interpreter(map, opts)
+    }
+
+    private fun load(ctx: Context): Interpreter {
+        val cur = ip
+        if (cur != null) return cur
+        val made = loadModel(ctx, "nudenet.tflite", 4)
         ip = made
         return made
     }
 
     private fun toast(ctx: Context, s: String) {
-        Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, s, Toast.LENGTH_LONG).show() }
+        Handler(Looper.getMainLooper()).post {
+            lastToast?.cancel()
+            val t = Toast.makeText(ctx, s, Toast.LENGTH_SHORT)
+            lastToast = t
+            t.show()
+        }
     }
 
     private fun fmt(i: Int, v: Float): String = names[i] + " " + String.format(Locale.US, "%.2f", v)
@@ -104,6 +132,47 @@ object Vision {
         }, 4000)
     }
 
+    private fun skinRatio(ctx: Context, src: Bitmap, r: Rect): Float {
+        if (skFailed) return -1f
+        try {
+            val m: Interpreter = sk ?: loadModel(ctx, "skin.tflite", 2).also { sk = it }
+            skCv.drawBitmap(src, r, Rect(0, 0, K, K), paint)
+            skSq.getPixels(skPx, 0, K, 0, 0, K, K)
+            skIn.clear()
+            for (p in skPx) {
+                skIn.putFloat(((p shr 16) and 255) / 127.5f - 1f)
+                skIn.putFloat(((p shr 8) and 255) / 127.5f - 1f)
+                skIn.putFloat((p and 255) / 127.5f - 1f)
+            }
+            skIn.rewind()
+            val sh: IntArray = m.getOutputTensor(0).shape()
+            if (sh.size != 4) {
+                skFailed = true
+                return -1f
+            }
+            val cur = skOut
+            val o: Array<Array<Array<FloatArray>>> =
+                if (cur != null && cur[0].size == sh[1] && cur[0][0].size == sh[2] && cur[0][0][0].size == sh[3]) cur
+                else Array(1) { Array(sh[1]) { Array(sh[2]) { FloatArray(sh[3]) } } }.also { skOut = it }
+            m.run(skIn, o)
+            var cnt = 0
+            for (y in 0 until sh[1]) {
+                for (x in 0 until sh[2]) {
+                    val v = o[0][y][x]
+                    var best = 0
+                    for (c in 1 until sh[3]) {
+                        if (v[c] > v[best]) best = c
+                    }
+                    if (best == SKIN_CLASS) cnt++
+                }
+            }
+            return cnt.toFloat() / (sh[1] * sh[2])
+        } catch (t: Throwable) {
+            skFailed = true
+            return -1f
+        }
+    }
+
     @Synchronized
     fun isUnsafe(ctx: Context, src: Bitmap): Boolean {
         val m = load(ctx)
@@ -117,21 +186,48 @@ object Vision {
         } else {
             tiles.add(Rect(0, 0, w, h))
         }
-        bs = 0f; bsC = 0; bf = 0f; bfC = 0
-        for (r in tiles) scan(m, src, r)
 
         var level = 0
         var why = ""
-        if (bs >= NOW_STRONG) { level = 2; why = fmt(bsC, bs) }
-        else if (bf >= NOW_SOFT) { level = 2; why = fmt(bfC, bf) }
-        else if (bs >= PEND_STRONG) { level = 1; why = fmt(bsC, bs) }
-        else if (bf >= PEND_SOFT) { level = 1; why = fmt(bfC, bf) }
+        var dE = 0f
+        var dC = 0f
+        var dS = -2f
+        for (r in tiles) {
+            scan(m, src, r)
+            if (bs > dE) dE = bs
+            if (bf > dC) dC = bf
+            var lv = 0
+            var w2 = ""
+            if (bs >= NOW_STRONG) { lv = 2; w2 = fmt(bsC, bs) }
+            else if (bs >= PEND_STRONG) { lv = 1; w2 = fmt(bsC, bs) }
+            if (bf >= SOFT_MIN) {
+                val skin = skinRatio(ctx, src, r)
+                if (skin > dS) dS = skin
+                var l2 = 0
+                if (skin >= 0f) {
+                    if (skin >= SKIN_HIGH) l2 = 2
+                    else if (skin >= SKIN_MIN) l2 = if (bf >= NOW_SOFT_SKIN) 2 else 1
+                } else {
+                    l2 = if (bf >= NOW_SOFT_ALONE) 2 else if (bf >= PEND_SOFT_ALONE) 1 else 0
+                }
+                if (l2 > lv) {
+                    lv = l2
+                    w2 = fmt(bfC, bf) + " skin " + String.format(Locale.US, "%.2f", skin)
+                }
+            }
+            if (lv > level) { level = lv; why = w2 }
+        }
+
+        if (DEBUG && (dE >= 0.20f || dC >= 0.25f)) {
+            val sTxt = if (dS < -1.5f) "-" else if (dS < 0f) "n/a" else String.format(Locale.US, "%.2f", dS)
+            toast(ctx, String.format(Locale.US, "EXP %.2f | COV %.2f | SKIN %s", dE, dC, sTxt))
+        }
 
         val now = SystemClock.elapsedRealtime()
         if (level == 0) return false
         if (level == 2 || now - pendingAt < CONFIRM_MS) {
             pendingAt = 0L
-            toast(ctx, why)
+            toast(ctx, "STOP: " + why)
             stopMedia(ctx)
             try { Thread.sleep(500) } catch (_: Throwable) {}
             return true
@@ -141,6 +237,7 @@ object Vision {
     }
 
     private fun scan(m: Interpreter, src: Bitmap, r: Rect) {
+        bs = 0f; bsC = 0; bf = 0f; bfC = 0
         val sc = minOf(S.toFloat() / r.width(), S.toFloat() / r.height())
         val dw = (r.width() * sc).toInt()
         val dh = (r.height() * sc).toInt()
