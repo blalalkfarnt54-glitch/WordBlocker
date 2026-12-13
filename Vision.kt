@@ -6,16 +6,36 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.widget.Toast
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.util.Locale
 
 object Vision {
+    // ===== أرقام الضبط (غيّرها حسب نتيجتك) =====
+    private const val NOW_STRONG = 0.50f    // مكشوف: طلوع فوري
+    private const val PEND_STRONG = 0.30f   // مكشوف بشك: يحتاج تأكيد
+    private const val NOW_SOFT = 0.70f      // لبس غير لائق بدرجة عالية: طلوع فوري
+    private const val PEND_SOFT = 0.45f     // لبس غير لائق: يحتاج تأكيد
+    private const val CONFIRM_MS = 3000L    // مدة التأكيد
+    // ===========================================
+
     private const val S = 640
     private var ip: Interpreter? = null
     private var out: Array<Array<FloatArray>>? = null
+    private var pendingAt = 0L
+    private val names = arrayOf(
+        "FEMALE_GENITALIA_COVERED", "FACE_FEMALE", "BUTTOCKS_EXPOSED", "FEMALE_BREAST_EXPOSED",
+        "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED", "ANUS_EXPOSED", "FEET_EXPOSED", "BELLY_COVERED",
+        "FEET_COVERED", "ARMPITS_COVERED", "ARMPITS_EXPOSED", "FACE_MALE", "BELLY_EXPOSED",
+        "MALE_GENITALIA_EXPOSED", "ANUS_COVERED", "FEMALE_BREAST_COVERED", "BUTTOCKS_COVERED"
+    )
     private val strong = intArrayOf(2, 3, 4, 6, 14)
     private val soft = intArrayOf(0, 15, 16, 17)
     private val sq: Bitmap = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888)
@@ -23,6 +43,11 @@ object Vision {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val px = IntArray(S * S)
     private val bb: ByteBuffer = ByteBuffer.allocateDirect(S * S * 3 * 4).order(ByteOrder.nativeOrder())
+
+    private var bs = 0f
+    private var bsC = 0
+    private var bf = 0f
+    private var bfC = 0
 
     private fun load(ctx: Context): Interpreter {
         val cur = ip
@@ -37,12 +62,15 @@ object Vision {
         return made
     }
 
+    private fun toast(ctx: Context, s: String) {
+        Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, s, Toast.LENGTH_LONG).show() }
+    }
+
+    private fun fmt(i: Int, v: Float): String = names[i] + " " + String.format(Locale.US, "%.2f", v)
+
     @Synchronized
     fun isUnsafe(ctx: Context, src: Bitmap): Boolean {
         val m = load(ctx)
-        val sp = ctx.getSharedPreferences("p", 0)
-        val ts = sp.getFloat("t_strong", 0.25f)
-        val tf = sp.getFloat("t_soft", 0.35f)
         val w = src.width
         val h = src.height
         val tiles = ArrayList<Rect>()
@@ -53,13 +81,28 @@ object Vision {
         } else {
             tiles.add(Rect(0, 0, w, h))
         }
-        for (r in tiles) {
-            if (check(m, src, r, ts, tf)) return true
+        bs = 0f; bsC = 0; bf = 0f; bfC = 0
+        for (r in tiles) scan(m, src, r)
+
+        var level = 0
+        var why = ""
+        if (bs >= NOW_STRONG) { level = 2; why = fmt(bsC, bs) }
+        else if (bf >= NOW_SOFT) { level = 2; why = fmt(bfC, bf) }
+        else if (bs >= PEND_STRONG) { level = 1; why = fmt(bsC, bs) }
+        else if (bf >= PEND_SOFT) { level = 1; why = fmt(bfC, bf) }
+
+        val now = SystemClock.elapsedRealtime()
+        if (level == 0) return false
+        if (level == 2 || now - pendingAt < CONFIRM_MS) {
+            pendingAt = 0L
+            toast(ctx, why)
+            return true
         }
+        pendingAt = now
         return false
     }
 
-    private fun check(m: Interpreter, src: Bitmap, r: Rect, ts: Float, tf: Float): Boolean {
+    private fun scan(m: Interpreter, src: Bitmap, r: Rect) {
         val sc = minOf(S.toFloat() / r.width(), S.toFloat() / r.height())
         val dw = (r.width() * sc).toInt()
         val dh = (r.height() * sc).toInt()
@@ -88,16 +131,15 @@ object Vision {
             for (c in strong) {
                 if (c < nc) {
                     val v: Float = if (cf) o[0][4 + c][i] else o[0][i][4 + c]
-                    if (v >= ts) return true
+                    if (v > bs) { bs = v; bsC = c }
                 }
             }
             for (c in soft) {
                 if (c < nc) {
                     val v: Float = if (cf) o[0][4 + c][i] else o[0][i][4 + c]
-                    if (v >= tf) return true
+                    if (v > bf) { bf = v; bfC = c }
                 }
             }
         }
-        return false
     }
 }
