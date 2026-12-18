@@ -20,20 +20,6 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.util.Locale
 
-object Learn {
-    fun floor(ctx: Context, min: Float): Float {
-        return min
-    }
-
-    fun judge(ctx: Context, dE: Float, dC: Float, dS: Float): Int {
-        return 0
-    }
-
-    fun setLast(ctx: Context, dE: Float, dC: Float, dS: Float) {
-        // يمكن لاحقاً حفظ القيم في SharedPreferences إذا احتجت التعلم
-    }
-}
-
 object Vision {
     // ===== أرقام الضبط =====
     private const val DEBUG = true          // غيّرها إلى false لإخفاء الأرقام
@@ -45,6 +31,9 @@ object Vision {
     private const val NOW_SOFT_SKIN = 0.55f
     private const val NOW_SOFT_ALONE = 0.70f
     private const val PEND_SOFT_ALONE = 0.55f
+    private const val FACE_MIN = 0.35f      // وجه امرأة
+    private const val SHEER_SKIN = 0.25f    // وجه + جلد كثير: يحتاج تأكيد
+    private const val SHEER_HIGH = 0.40f    // وجه + جلد كثير جداً: طلوع فوري
     private const val CONFIRM_MS = 3000L
     // =======================
 
@@ -53,6 +42,8 @@ object Vision {
     private const val SKIN_CLASS = 2
 
     private var ip: Interpreter? = null
+    private var big: Interpreter? = null
+    private var bigFailed = false
     private var sk: Interpreter? = null
     private var skFailed = false
     private var out: Array<Array<FloatArray>>? = null
@@ -85,6 +76,7 @@ object Vision {
     private var bsC = 0
     private var bf = 0f
     private var bfC = 0
+    private var bface = 0f
 
     private fun loadModel(ctx: Context, file: String, threads: Int): Interpreter {
         val fd = ctx.assets.openFd(file)
@@ -101,6 +93,20 @@ object Vision {
         val made = loadModel(ctx, "nudenet.tflite", 4)
         ip = made
         return made
+    }
+
+    private fun loadBig(ctx: Context): Interpreter? {
+        if (bigFailed) return null
+        val cur = big
+        if (cur != null) return cur
+        return try {
+            val m = loadModel(ctx, "nudenet_m.tflite", 4)
+            big = m
+            m
+        } catch (t: Throwable) {
+            bigFailed = true
+            null
+        }
     }
 
     private fun toast(ctx: Context, s: String) {
@@ -187,9 +193,24 @@ object Vision {
         }
     }
 
+    // يفحص بالنموذج الصغير، وإذا شك يعيد الفحص بالنموذج الكبير ويأخذ الأعلى
+    private fun detect(ctx: Context, src: Bitmap, r: Rect) {
+        scan(load(ctx), src, r)
+        if (bface < FACE_MIN && bs < 0.12f && bf < 0.18f) return
+        val b = loadBig(ctx) ?: return
+        val s1 = bs
+        val sc1 = bsC
+        val f1 = bf
+        val fc1 = bfC
+        val fa1 = bface
+        scan(b, src, r)
+        if (s1 > bs) { bs = s1; bsC = sc1 }
+        if (f1 > bf) { bf = f1; bfC = fc1 }
+        if (fa1 > bface) bface = fa1
+    }
+
     @Synchronized
     fun isUnsafe(ctx: Context, src: Bitmap): Boolean {
-        val m = load(ctx)
         val w = src.width
         val h = src.height
         val tiles = ArrayList<Rect>()
@@ -206,16 +227,19 @@ object Vision {
         var why = ""
         var dE = 0f
         var dC = 0f
+        var dF = 0f
         var dS = -2f
         for (r in tiles) {
-            scan(m, src, r)
+            detect(ctx, src, r)
             if (bs > dE) dE = bs
             if (bf > dC) dC = bf
+            if (bface > dF) dF = bface
             var lv = 0
             var w2 = ""
             if (bs >= NOW_STRONG) { lv = 2; w2 = fmt(bsC, bs) }
             else if (bs >= PEND_STRONG) { lv = 1; w2 = fmt(bsC, bs) }
-            if (bf >= fl) {
+            val faceOn = bface >= FACE_MIN
+            if (bf >= fl || faceOn) {
                 val skin = skinRatio(ctx, src, r)
                 if (skin > dS) dS = skin
                 if (bf >= SOFT_MIN) {
@@ -231,6 +255,14 @@ object Vision {
                         w2 = fmt(bfC, bf) + " skin " + String.format(Locale.US, "%.2f", skin)
                     }
                 }
+                if (faceOn && skin >= SHEER_SKIN) {
+                    val l3 = if (skin >= SHEER_HIGH) 2 else 1
+                    if (l3 > lv) {
+                        lv = l3
+                        w2 = "SHEER face " + String.format(Locale.US, "%.2f", bface) +
+                            " skin " + String.format(Locale.US, "%.2f", skin)
+                    }
+                }
             }
             if (lv > level) { level = lv; why = w2 }
         }
@@ -239,9 +271,9 @@ object Vision {
         if (verdict == 1 && level < 2) { level = 2; why = "LEARNED" }
         else if (verdict == -1 && dE < PEND_STRONG) level = 0
 
-        if (DEBUG && (dE >= 0.20f || dC >= 0.25f)) {
+        if (DEBUG && (dE >= 0.20f || dC >= 0.25f || dF >= FACE_MIN)) {
             val sTxt = if (dS < -1.5f) "-" else if (dS < 0f) "n/a" else String.format(Locale.US, "%.2f", dS)
-            toast(ctx, String.format(Locale.US, "EXP %.2f | COV %.2f | SKIN %s", dE, dC, sTxt))
+            toast(ctx, String.format(Locale.US, "EXP %.2f | COV %.2f | FACE %.2f | SKIN %s", dE, dC, dF, sTxt))
         }
 
         val now = SystemClock.elapsedRealtime()
@@ -260,7 +292,6 @@ object Vision {
 
     @Synchronized
     fun measure(ctx: Context, src: Bitmap): FloatArray {
-        val m = load(ctx)
         val w = src.width
         val h = src.height
         val parts = ArrayList<Rect>()
@@ -275,7 +306,7 @@ object Vision {
         var c = 0f
         var s = -1f
         for (r in parts) {
-            scan(m, src, r)
+            detect(ctx, src, r)
             if (bs > e) e = bs
             if (bf > c) c = bf
             val sk2 = skinRatio(ctx, src, r)
@@ -285,7 +316,7 @@ object Vision {
     }
 
     private fun scan(m: Interpreter, src: Bitmap, r: Rect) {
-        bs = 0f; bsC = 0; bf = 0f; bfC = 0
+        bs = 0f; bsC = 0; bf = 0f; bfC = 0; bface = 0f
         val sc = minOf(S.toFloat() / r.width(), S.toFloat() / r.height())
         val dw = (r.width() * sc).toInt()
         val dh = (r.height() * sc).toInt()
@@ -311,6 +342,10 @@ object Vision {
         val nc = (if (cf) sh[1] else sh[2]) - 4
         val n = if (cf) sh[2] else sh[1]
         for (i in 0 until n) {
+            if (nc > 1) {
+                val fv: Float = if (cf) o[0][5][i] else o[0][i][5]
+                if (fv > bface) bface = fv
+            }
             for (c in strong) {
                 if (c < nc) {
                     val v: Float = if (cf) o[0][4 + c][i] else o[0][i][4 + c]
